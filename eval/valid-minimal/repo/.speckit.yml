@@ -1,0 +1,2 @@
+junit_report_path: "junit.xml"
+scan_root: "."

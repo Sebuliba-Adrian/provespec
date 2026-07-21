@@ -1,5 +1,8 @@
 pub mod config;
 pub mod error;
+pub mod eval;
+pub mod judge;
+pub mod junit;
 pub mod lockfile;
 pub mod scaffold;
 pub mod spec;

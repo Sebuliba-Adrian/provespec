@@ -12,7 +12,16 @@ requirements:
       - given: The starting state or precondition.
         when: The action taken.
         then: The observable, checkable outcome.
+        verification: test   # test (default) | judge — see note below
     depends_on: []
+    design_refs: []   # ids from system_design below, if you're using it
+
+# `verification: test` (the default) means this criterion can ONLY be
+# resolved by a real test result — `provespec judge submit` refuses it
+# outright. Only mark a criterion `verification: judge` if it's genuinely
+# not mechanically testable (subjective UX, "feels intuitive", etc.) —
+# that's what actually enforces TDD here: you can't judge your way past a
+# criterion the spec says must be proven by a test.
 
 constraints: []
   # - id: CON-001
@@ -27,6 +36,22 @@ examples: []
 
 out_of_scope: []
   # - "Anything explicitly not covered by this spec."
+
+# Optional: capture architecture decisions and give requirements something
+# concrete to point at via design_refs above. Omit entirely for specs where
+# architecture is trivial — design_coverage is only scored when this section
+# is present at all.
+# system_design:
+#   components:
+#     - id: COMP-example
+#       description: What this component does.
+#   data_model: []
+#   interfaces: []
+#   decisions:
+#     - id: DEC-001
+#       description: The decision made.
+#       rationale: Why.
+#       alternatives_considered: ["Option A", "Option B"]
 ---
 
 ## Context

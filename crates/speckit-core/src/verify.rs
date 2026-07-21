@@ -1,16 +1,27 @@
 //! Orchestrates the verification loop: structural validation, traceability
-//! scan, test execution, and drift check, combined into a single score.
+//! scan, per-criterion verification (JUnit evidence, judge verdicts, or a
+//! legacy marker-based fallback), design-ref coverage, and drift check,
+//! combined into a single score.
 //!
-//! Test execution deliberately does NOT try to parse arbitrary test-runner
-//! output into a per-requirement pass/fail — every ecosystem (jest, pytest,
-//! cargo test, go test, JUnit...) formats results differently, and a fragile
-//! parser would undermine the "accuracy" goal rather than serve it. Instead:
-//! requirements are linked to test coverage via the same `@spec:REQ-NNN`
-//! marker convention traceability uses, and the test command's overall
-//! pass/fail is applied to every requirement that has such coverage. A global
-//! failure means "at least one covered requirement may be broken", not a
-//! per-requirement verdict — that precision requires a framework-specific
-//! result parser (JUnit XML, `cargo test --format json`, ...), left for v2.
+//! The core accuracy fix over the original coverage-ratio approach: a
+//! marker existing somewhere no longer counts as "verified." Every
+//! acceptance criterion gets its own verdict, resolved in this priority
+//! order:
+//!
+//! 1. JUnit evidence (`config.junit_report_path`), matched to a requirement
+//!    by substring on test name/classname — real, framework-agnostic,
+//!    per-requirement pass/fail.
+//! 2. A judge verdict from `judge/verdicts.json` — only for criteria
+//!    explicitly marked `verification: judge` in the spec (see
+//!    [`crate::spec::VerificationMode`]); this is the actual TDD
+//!    enforcement mechanism, since a `test`-mode criterion can never be
+//!    resolved this way.
+//! 3. A legacy fallback for repos with no JUnit output configured: a
+//!    traceability marker in a test-looking path, combined with the
+//!    whole-suite `test_command` result. Weaker signal, kept only so those
+//!    repos aren't left with nothing.
+//! 4. Ungraded — scores 0 and is listed in `needs_test`/`needs_judge` so the
+//!    agent knows exactly what to do next.
 
 use std::path::Path;
 use std::process::Command;
@@ -18,9 +29,13 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::judge::{Verdict, VerdictStore};
+use crate::junit::{self, JUnitCase};
 use crate::lockfile::{DriftReport, Lockfile};
-use crate::spec::Spec;
+use crate::spec::{Spec, VerificationMode};
 use crate::traceability::{self, TraceabilityMatrix};
+
+const TEST_PATH_HINTS: &[&str] = &["test", "tests", "spec", "specs", "__tests__"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestRunResult {
@@ -32,14 +47,70 @@ pub struct TestRunResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "source")]
+pub enum VerifiedBy {
+    Test { passed: bool },
+    Judge { verdict: Verdict, justification: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CriterionOutcome {
+    pub requirement_id: String,
+    pub criterion_index: usize,
+    pub given: String,
+    pub when: String,
+    pub then: String,
+    pub verification_mode: VerificationMode,
+    pub verified_by: Option<VerifiedBy>,
+}
+
+impl CriterionOutcome {
+    pub fn score(&self) -> f64 {
+        match &self.verified_by {
+            Some(VerifiedBy::Test { passed }) => {
+                if *passed {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Some(VerifiedBy::Judge { verdict, .. }) if *verdict == Verdict::Pass => 1.0,
+            Some(VerifiedBy::Judge { .. }) => 0.0,
+            None => 0.0,
+        }
+    }
+
+    fn as_ref(&self) -> CriterionRef {
+        CriterionRef {
+            requirement_id: self.requirement_id.clone(),
+            criterion_index: self.criterion_index,
+            given: self.given.clone(),
+            when: self.when.clone(),
+            then: self.then.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CriterionRef {
+    pub requirement_id: String,
+    pub criterion_index: usize,
+    pub given: String,
+    pub when: String,
+    pub then: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoreBreakdown {
     pub structural_weight: f64,
-    pub traceability_weight: f64,
-    pub test_weight: f64,
+    pub implementation_coverage_weight: f64,
+    pub verification_weight: f64,
+    pub design_coverage_weight: f64,
     pub drift_weight: f64,
     pub structural_score: f64,
-    pub traceability_score: f64,
-    pub test_score: Option<f64>,
+    pub implementation_coverage_score: f64,
+    pub verification_score: f64,
+    pub design_coverage_score: Option<f64>,
     pub drift_score: Option<f64>,
 }
 
@@ -48,44 +119,141 @@ pub struct VerifyReport {
     pub spec_id: String,
     pub structural_valid: bool,
     pub traceability: TraceabilityMatrix,
-    pub requirement_coverage_ratio: f64,
+    pub implementation_coverage_ratio: f64,
+    pub criteria: Vec<CriterionOutcome>,
+    pub verification_ratio: f64,
+    pub design_coverage_ratio: Option<f64>,
+    pub needs_test: Vec<CriterionRef>,
+    pub needs_judge: Vec<CriterionRef>,
     pub test_result: Option<TestRunResult>,
     pub drift: Option<DriftReport>,
     pub score: f64,
     pub score_breakdown: ScoreBreakdown,
 }
 
-/// Runs every mechanical check against an already-loaded (and therefore
-/// already schema+semantically valid) spec. `structural_valid` is always
-/// `true` here — callers that need to report a structural failure should
-/// catch the `Spec::load` error before calling this, since an invalid spec
-/// can't produce the rest of the checks meaningfully.
-pub fn run(spec: &Spec, repo_root: &Path, config: &Config, lockfile: Option<&Lockfile>) -> std::io::Result<VerifyReport> {
+pub fn run(
+    spec: &Spec,
+    repo_root: &Path,
+    config: &Config,
+    lockfile: Option<&Lockfile>,
+    verdicts: &VerdictStore,
+) -> std::io::Result<VerifyReport> {
     let scan_root = repo_root.join(&config.scan_root);
     let requirement_ids = spec.requirement_ids().into_iter().collect();
     let traceability = traceability::scan(&scan_root, &requirement_ids)?;
-    let coverage_ratio = traceability.coverage_ratio(spec.requirements.len());
+    let implementation_coverage_ratio = traceability.coverage_ratio(spec.requirements.len());
 
     let test_result = config.test_command.as_ref().map(|cmd| run_test_command(cmd, repo_root));
 
+    let junit_cases: Option<Vec<JUnitCase>> = config
+        .junit_report_path
+        .as_ref()
+        .map(|p| repo_root.join(p))
+        .filter(|p| p.exists())
+        .map(|p| junit::parse(&p))
+        .transpose()
+        .unwrap_or(None); // a malformed report degrades to "no junit evidence" rather than failing verify
+
+    let mut criteria = Vec::new();
+    let mut needs_test = Vec::new();
+    let mut needs_judge = Vec::new();
+
+    for req in &spec.requirements {
+        let legacy_test_backed = has_legacy_test_evidence(&traceability, &req.id);
+        for (idx, ac) in req.acceptance_criteria.iter().enumerate() {
+            let junit_verdict = junit_cases
+                .as_deref()
+                .and_then(|cases| junit::verdict_for_requirement(cases, &req.id));
+
+            let verified_by = if let Some(passed) = junit_verdict {
+                Some(VerifiedBy::Test { passed })
+            } else if let Some(judge_verdict) = verdicts.get(&req.id, idx).filter(|_| ac.verification == VerificationMode::Judge) {
+                Some(VerifiedBy::Judge {
+                    verdict: judge_verdict.verdict,
+                    justification: judge_verdict.justification.clone(),
+                })
+            } else if legacy_test_backed {
+                test_result.as_ref().map(|t| VerifiedBy::Test { passed: t.passed })
+            } else {
+                None
+            };
+
+            let outcome = CriterionOutcome {
+                requirement_id: req.id.clone(),
+                criterion_index: idx,
+                given: ac.given.clone(),
+                when: ac.when.clone(),
+                then: ac.then.clone(),
+                verification_mode: ac.verification.clone(),
+                verified_by,
+            };
+
+            if outcome.verified_by.is_none() {
+                match ac.verification {
+                    VerificationMode::Test => needs_test.push(outcome.as_ref()),
+                    VerificationMode::Judge => needs_judge.push(outcome.as_ref()),
+                }
+            }
+            criteria.push(outcome);
+        }
+    }
+
+    let verification_ratio = if criteria.is_empty() {
+        1.0
+    } else {
+        criteria.iter().map(CriterionOutcome::score).sum::<f64>() / criteria.len() as f64
+    };
+
+    let design_coverage_ratio = spec.system_design.as_ref().map(|_| {
+        let with_refs = spec.requirements.iter().filter(|r| !r.design_refs.is_empty()).count();
+        with_refs as f64 / spec.requirements.len() as f64
+    });
+
     let drift = lockfile.map(|lf| lf.check_drift(spec, repo_root));
 
-    let breakdown = score(coverage_ratio, &test_result, &drift);
+    let breakdown = score(implementation_coverage_ratio, verification_ratio, design_coverage_ratio, &drift);
     let total = breakdown.structural_score * breakdown.structural_weight
-        + breakdown.traceability_score * breakdown.traceability_weight
-        + breakdown.test_score.unwrap_or(0.0) * breakdown.test_weight
+        + breakdown.implementation_coverage_score * breakdown.implementation_coverage_weight
+        + breakdown.verification_score * breakdown.verification_weight
+        + breakdown.design_coverage_score.unwrap_or(0.0) * breakdown.design_coverage_weight
         + breakdown.drift_score.unwrap_or(0.0) * breakdown.drift_weight;
 
     Ok(VerifyReport {
         spec_id: spec.id.clone(),
         structural_valid: true,
         traceability,
-        requirement_coverage_ratio: coverage_ratio,
+        implementation_coverage_ratio,
+        criteria,
+        verification_ratio,
+        design_coverage_ratio,
+        needs_test,
+        needs_judge,
         test_result,
         drift,
         score: total,
         score_breakdown: breakdown,
     })
+}
+
+fn has_legacy_test_evidence(traceability: &TraceabilityMatrix, req_id: &str) -> bool {
+    traceability
+        .covered
+        .get(req_id)
+        .map(|markers| markers.iter().any(|m| looks_like_test_path(&m.file)))
+        .unwrap_or(false)
+}
+
+fn looks_like_test_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        TEST_PATH_HINTS.contains(&s.as_str())
+    }) || path
+        .file_stem()
+        .map(|s| {
+            let s = s.to_string_lossy().to_ascii_lowercase();
+            s.starts_with("test_") || s.ends_with("_test") || s.ends_with(".test") || s.contains(".test.")
+        })
+        .unwrap_or(false)
 }
 
 fn run_test_command(cmd: &str, repo_root: &Path) -> TestRunResult {
@@ -108,22 +276,26 @@ fn run_test_command(cmd: &str, repo_root: &Path) -> TestRunResult {
     }
 }
 
-/// Weights renormalize across whichever signals are actually available: a
-/// repo with no `test_command` configured and no prior `spec.lock` is scored
-/// on structural validity + traceability alone, rather than being penalized
-/// for signals it was never asked to produce.
-fn score(coverage_ratio: f64, test_result: &Option<TestRunResult>, drift: &Option<DriftReport>) -> ScoreBreakdown {
-    const STRUCTURAL: f64 = 0.25;
-    const TRACEABILITY: f64 = 0.40;
-    const TEST: f64 = 0.25;
-    const DRIFT: f64 = 0.10;
+/// Weights renormalize across whichever signals are actually available:
+/// design coverage only counts when the spec uses `system_design`, and
+/// drift only counts once a `spec.lock` exists.
+fn score(
+    implementation_coverage_ratio: f64,
+    verification_ratio: f64,
+    design_coverage_ratio: Option<f64>,
+    drift: &Option<DriftReport>,
+) -> ScoreBreakdown {
+    const STRUCTURAL: f64 = 0.10;
+    const IMPLEMENTATION: f64 = 0.15;
+    const VERIFICATION: f64 = 0.45;
+    const DESIGN: f64 = 0.15;
+    const DRIFT: f64 = 0.15;
 
-    let test_score = test_result.as_ref().map(|r| if r.passed { 1.0 } else { 0.0 });
     let drift_score = drift.as_ref().map(|d| if d.is_clean() { 1.0 } else { 0.0 });
 
-    let mut total_weight = STRUCTURAL + TRACEABILITY;
-    if test_score.is_some() {
-        total_weight += TEST;
+    let mut total_weight = STRUCTURAL + IMPLEMENTATION + VERIFICATION;
+    if design_coverage_ratio.is_some() {
+        total_weight += DESIGN;
     }
     if drift_score.is_some() {
         total_weight += DRIFT;
@@ -133,12 +305,14 @@ fn score(coverage_ratio: f64, test_result: &Option<TestRunResult>, drift: &Optio
 
     ScoreBreakdown {
         structural_weight: norm(STRUCTURAL),
-        traceability_weight: norm(TRACEABILITY),
-        test_weight: if test_score.is_some() { norm(TEST) } else { 0.0 },
+        implementation_coverage_weight: norm(IMPLEMENTATION),
+        verification_weight: norm(VERIFICATION),
+        design_coverage_weight: if design_coverage_ratio.is_some() { norm(DESIGN) } else { 0.0 },
         drift_weight: if drift_score.is_some() { norm(DRIFT) } else { 0.0 },
         structural_score: 1.0,
-        traceability_score: coverage_ratio,
-        test_score,
+        implementation_coverage_score: implementation_coverage_ratio,
+        verification_score: verification_ratio,
+        design_coverage_score: design_coverage_ratio,
         drift_score,
     }
 }

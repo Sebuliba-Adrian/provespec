@@ -1,6 +1,6 @@
 ---
 name: spec-workflow
-description: Spec-driven development workflow backed by the provespec CLI — write a spec, plan against it, implement with traceability markers, then run the mechanical verification loop before calling anything done. Use whenever the user asks to build a feature "from a spec," or asks to use ProveSpec/provespec, or when a repo has a specs/ directory with .provespec.yml.
+description: Spec-driven, TDD-enforced development workflow backed by the provespec CLI — write a spec, plan against it (including system design when architecture matters), implement test-first with traceability markers, then run the mechanical verification loop (real per-requirement test evidence + judge round-trip for genuinely subjective criteria) before calling anything done. Use whenever the user asks to build a feature "from a spec," or asks to use ProveSpec/provespec, or when a repo has a specs/ directory with .provespec.yml.
 ---
 
 # Spec Workflow
@@ -25,52 +25,88 @@ widget-export`. If no phase is given, ask which one before doing anything.
    with real requirements, acceptance criteria (Given/When/Then), priorities,
    constraints, and examples — ask the user clarifying questions for
    anything ambiguous rather than inventing requirements.
-3. Run `provespec spec validate <slug>` and fix any reported errors before
+3. For each acceptance criterion, leave `verification: test` (the default)
+   unless it's genuinely not mechanically testable (subjective UX, "feels
+   fast", etc.) — only then mark it `verification: judge`. Be honest here:
+   marking something `judge` just to avoid writing a test defeats the whole
+   point of this workflow. If more than a couple of criteria in a spec want
+   `judge`, that's a signal to push back and ask whether they can be made
+   testable instead.
+4. If the feature has real architectural surface (new components, a data
+   model, an API contract, a consequential design decision), fill in
+   `system_design` and point requirements at it via `design_refs`. Skip it
+   entirely for specs where architecture is trivial — an absent
+   `system_design` section just isn't scored, it isn't penalized.
+5. Run `provespec spec validate <slug>` and fix any reported errors before
    moving on.
 
 ### `plan <slug>`
 
 1. Read `specs/<slug>/spec.md`.
 2. Write `specs/<slug>/plan.md` from `templates/plan.md.tmpl`, filling in one
-   section per requirement: approach, files touched, and how it will be
-   verified (a specific test, or "needs judge" if no mechanical test can
-   check it).
+   section per requirement: approach, files touched, and which test(s) will
+   satisfy each `test`-mode criterion (name them — you'll write these first
+   in `implement`). For `judge`-mode criteria, note that a judge verdict
+   will be submitted after implementation instead.
 3. Every requirement in the spec must have a plan section. If a requirement
    can't be planned yet (missing information), say so explicitly instead of
    filling in something vague.
+4. If the repo doesn't yet configure `junit_report_path` in `.provespec.yml`
+   and its test framework can emit JUnit XML (pytest `--junitxml`,
+   `jest-junit`, `karma-junit-reporter`, Maven Surefire/Gradle test reports,
+   `cargo-nextest`, ...), set it up now. Without it, `verify` falls back to a
+   much weaker whole-suite pass/fail signal.
 
-### `implement <slug>`
+### `implement <slug>` — test-first, enforced
 
-1. Follow `specs/<slug>/plan.md` requirement by requirement.
-2. Every function/module/test that satisfies a requirement must carry an
-   `@spec:REQ-NNN` marker (a plain comment — no special syntax needed, any
-   language's comment style works) so the traceability scan can find it.
-3. Do not mark work done here — that's what `verify` is for.
+1. For each requirement, **write the test(s) named in the plan before the
+   implementation**, and confirm they fail for the right reason first. This
+   is the actual discipline, not just a suggestion — `verify` structurally
+   can't pass a `test`-mode criterion without a real test result, so
+   skipping this step just means a lower score later, not a shortcut now.
+2. Name each test so it contains its requirement id (`REQ_001`, not
+   `REQ-001` — most languages don't allow hyphens in identifiers). That's
+   the convention `verify`'s JUnit matching relies on.
+3. Implement until the test(s) pass. Every function/module/test that
+   satisfies a requirement must also carry an `@spec:REQ-NNN` marker (a
+   plain comment — any language's comment style works) so the traceability
+   scan can find it.
+4. Do not mark work done here — that's what `verify` is for.
 
 ### `verify <slug>`
 
 1. Run `provespec verify <slug>` (or `provespec spec validate <slug>` first if
    the spec itself changed since the last validate).
-2. Read the printed summary and `specs/<slug>/verify-report.json`:
-   - Any uncovered requirement means missing `@spec:` markers — go add them.
-   - A failing `test_command` means something in the plan wasn't actually
-     implemented correctly — go fix it, don't lower expectations to match.
-   - `spec_changed=true` drift means the spec was edited after the last
-     `provespec lock update` — regenerate the affected code before trusting
-     the score.
-3. For acceptance criteria with no mechanical test, use
-   `templates/judge-prompt.md.tmpl` yourself: fill in the requirement,
-   criterion, and evidence, then judge it with the same skepticism the
-   template asks for. Report the verdict alongside the mechanical results —
-   don't let an ungraded criterion silently count as passing.
-4. Once verification is clean, run `provespec lock update <slug>` to record
+2. Read the printed summary and `specs/<slug>/verify-report.json`. The score
+   is a composite of structural validity, implementation coverage (any
+   `@spec:` marker at all), verification (the real signal — see below),
+   design coverage (only if `system_design` is used), and drift.
+3. Work through `needs_test` first: every criterion listed there is
+   `verification: test` with no test evidence at all yet. Go write the test
+   — a judge verdict is not an option for these, `provespec judge submit` will
+   refuse them.
+4. Work through `needs_judge`: every criterion listed there is
+   `verification: judge` with no verdict recorded yet. Judge it yourself
+   using `templates/judge-prompt.md.tmpl` as a rubric — default to FAIL or
+   UNCERTAIN unless the evidence clearly satisfies the criterion — then run:
+   ```
+   provespec judge submit <slug> <requirement_id> <criterion_index> <pass|fail|uncertain> --justification "..."
+   ```
+   `uncertain` scores the same as `fail` — there's no partial credit for an
+   inconclusive judgment.
+5. If the whole-suite test run failed, or drift shows `spec_changed=true`,
+   fix the underlying issue (or regenerate) rather than reporting the score
+   as-is.
+6. Re-run `provespec verify <slug>` after any of the above until `needs_test`
+   and `needs_judge` are both empty and the whole-suite run passes.
+7. Once verification is clean, run `provespec lock update <slug>` to record
    what was generated. This is what makes future drift detection meaningful.
 
 ### `report <slug>`
 
 Run `provespec report <slug>` and summarize the result for the user in plain
-language: what's covered, what's missing, what's failing, and the overall
-score. Don't just paste the JSON.
+language: what's covered, what's verified vs. still ungraded, what's
+failing, and the overall score. Don't just paste the JSON.
 
 ## Ground rules
 
@@ -78,9 +114,13 @@ score. Don't just paste the JSON.
   that looks good because a check was skipped is worse than a low score
   that's honest — the whole point of this workflow is catching that gap
   mechanically instead of trusting a description of the work.
-- If `.provespec.yml` has no `test_command` configured and the target repo
-  clearly has a test suite, ask the user before leaving it unconfigured —
-  verification without test execution is a materially weaker guarantee.
+- Don't mark a criterion `verification: judge` to route around writing a
+  test for it. That field is an honesty check on the spec author (you) —
+  abusing it defeats the TDD enforcement entirely.
+- If `.provespec.yml` has no `test_command`/`junit_report_path` configured and
+  the target repo clearly has a test suite, ask the user before leaving it
+  unconfigured — verification without real test evidence is a materially
+  weaker guarantee.
 - Spec files are the source of truth. If an implementation detail conflicts
   with the spec, fix the code or update the spec through the user — don't
   silently drift away from it.

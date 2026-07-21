@@ -41,6 +41,9 @@
       "type": "array",
       "items": { "type": "string" },
       "default": []
+    },
+    "system_design": {
+      "$ref": "#/$defs/system_design"
     }
   },
   "$defs": {
@@ -70,6 +73,12 @@
             "pattern": "^REQ-[0-9]{3,}$"
           },
           "default": []
+        },
+        "design_refs": {
+          "type": "array",
+          "description": "IDs of system_design elements (components/data_model/interfaces/decisions) that realize this requirement.",
+          "items": { "type": "string" },
+          "default": []
         }
       }
     },
@@ -80,7 +89,13 @@
       "properties": {
         "given": { "type": "string", "minLength": 1 },
         "when": { "type": "string", "minLength": 1 },
-        "then": { "type": "string", "minLength": 1 }
+        "then": { "type": "string", "minLength": 1 },
+        "verification": {
+          "type": "string",
+          "description": "How this criterion may be resolved. 'test' (default) requires real test evidence — a judge verdict is rejected. 'judge' opts into judge-verdict resolution for criteria that are genuinely not mechanically testable.",
+          "enum": ["test", "judge"],
+          "default": "test"
+        }
       }
     },
     "constraint": {
@@ -111,6 +126,56 @@
         "description": { "type": "string", "minLength": 1 },
         "input": {},
         "output": {}
+      }
+    },
+    "system_design": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "components": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/design_element" },
+          "default": []
+        },
+        "data_model": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/design_element" },
+          "default": []
+        },
+        "interfaces": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/design_element" },
+          "default": []
+        },
+        "decisions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/design_decision" },
+          "default": []
+        }
+      }
+    },
+    "design_element": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "description"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 }
+      }
+    },
+    "design_decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "description"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "rationale": { "type": "string" },
+        "alternatives_considered": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        }
       }
     }
   }

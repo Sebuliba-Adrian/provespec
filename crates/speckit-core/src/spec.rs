@@ -33,11 +33,26 @@ pub enum Priority {
     Could,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VerificationMode {
+    /// Only real test evidence (JUnit result or the legacy test-marker
+    /// heuristic) can resolve this criterion — a judge verdict is rejected.
+    #[default]
+    Test,
+    /// Explicitly opted out of test-only resolution: a judge verdict is
+    /// accepted when no test evidence exists. For criteria that genuinely
+    /// aren't mechanically testable (subjective UX, "feels intuitive", ...).
+    Judge,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcceptanceCriterion {
     pub given: String,
     pub when: String,
     pub then: String,
+    #[serde(default)]
+    pub verification: VerificationMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +63,8 @@ pub struct Requirement {
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub design_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +94,47 @@ pub struct Example {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesignElement {
+    pub id: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesignDecision {
+    pub id: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default)]
+    pub alternatives_considered: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SystemDesign {
+    #[serde(default)]
+    pub components: Vec<DesignElement>,
+    #[serde(default)]
+    pub data_model: Vec<DesignElement>,
+    #[serde(default)]
+    pub interfaces: Vec<DesignElement>,
+    #[serde(default)]
+    pub decisions: Vec<DesignDecision>,
+}
+
+impl SystemDesign {
+    /// All ids a requirement's `design_refs` may point at.
+    pub fn all_ids(&self) -> HashSet<&str> {
+        self.components
+            .iter()
+            .map(|e| e.id.as_str())
+            .chain(self.data_model.iter().map(|e| e.id.as_str()))
+            .chain(self.interfaces.iter().map(|e| e.id.as_str()))
+            .chain(self.decisions.iter().map(|e| e.id.as_str()))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Spec {
     pub id: String,
     pub title: String,
@@ -89,6 +147,8 @@ pub struct Spec {
     pub examples: Vec<Example>,
     #[serde(default)]
     pub out_of_scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_design: Option<SystemDesign>,
 
     /// Free-form Markdown prose found after the frontmatter block. Not
     /// schema-validated; kept only so tooling can round-trip the file.
@@ -148,8 +208,9 @@ impl Spec {
         Ok(())
     }
 
-    /// Checks beyond what JSON Schema can express: unique requirement IDs
-    /// and dependencies that resolve to requirements that actually exist.
+    /// Checks beyond what JSON Schema can express: unique requirement IDs,
+    /// dependencies that resolve to requirements that actually exist, and
+    /// design_refs that resolve to real system_design elements.
     fn validate_semantics(&self) -> Result<()> {
         let mut seen: HashSet<&str> = HashSet::new();
         for req in &self.requirements {
@@ -171,6 +232,20 @@ impl Spec {
                 }
             }
         }
+
+        let design_ids = self.system_design.as_ref().map(SystemDesign::all_ids).unwrap_or_default();
+        for req in &self.requirements {
+            for design_ref in &req.design_refs {
+                if !design_ids.contains(design_ref.as_str()) {
+                    return Err(ProveSpecError::UnknownDesignRef {
+                        spec_id: self.id.clone(),
+                        req_id: req.id.clone(),
+                        design_ref: design_ref.clone(),
+                    });
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -190,6 +265,14 @@ impl Spec {
 
     pub fn requirements_by_id(&self) -> HashMap<String, &Requirement> {
         self.requirements.iter().map(|r| (r.id.clone(), r)).collect()
+    }
+
+    pub fn requirement(&self, req_id: &str) -> Option<&Requirement> {
+        self.requirements.iter().find(|r| r.id == req_id)
+    }
+
+    pub fn criterion(&self, req_id: &str, criterion_index: usize) -> Option<&AcceptanceCriterion> {
+        self.requirement(req_id)?.acceptance_criteria.get(criterion_index)
     }
 }
 
@@ -302,5 +385,66 @@ Some prose that should not be parsed.
         let modified = VALID.replace("0.1.0", "0.2.0");
         let spec_b = Spec::parse(&modified, Path::new("spec.md")).unwrap();
         assert_ne!(spec_a.content_hash(), spec_b.content_hash());
+    }
+
+    #[test]
+    fn verification_defaults_to_test() {
+        let spec = Spec::parse(VALID, Path::new("spec.md")).unwrap();
+        assert_eq!(spec.criterion("REQ-001", 0).unwrap().verification, VerificationMode::Test);
+    }
+
+    #[test]
+    fn verification_judge_parses() {
+        let with_judge = VALID.replacen(
+            "then: A CSV file with one row per widget is produced.",
+            "then: A CSV file with one row per widget is produced.\n        verification: judge",
+            1,
+        );
+        let spec = Spec::parse(&with_judge, Path::new("spec.md")).unwrap();
+        assert_eq!(spec.criterion("REQ-001", 0).unwrap().verification, VerificationMode::Judge);
+    }
+
+    const WITH_DESIGN: &str = r#"---
+id: widget-export
+title: Widget Export
+version: 0.1.0
+status: draft
+requirements:
+  - id: REQ-001
+    description: Export widgets as CSV.
+    priority: must
+    acceptance_criteria:
+      - given: A list of widgets exists.
+        when: The user requests CSV export.
+        then: A CSV file with one row per widget is produced.
+    design_refs: [COMP-export-service]
+system_design:
+  components:
+    - id: COMP-export-service
+      description: Handles CSV serialization of widget lists.
+---
+"#;
+
+    #[test]
+    fn design_refs_resolve_against_system_design() {
+        let spec = Spec::parse(WITH_DESIGN, Path::new("spec.md")).expect("should parse");
+        assert_eq!(spec.requirement("REQ-001").unwrap().design_refs, vec!["COMP-export-service"]);
+    }
+
+    #[test]
+    fn rejects_unknown_design_ref() {
+        let bad = WITH_DESIGN.replace("COMP-export-service]\nsystem_design:", "COMP-nonexistent]\nsystem_design:");
+        let err = Spec::parse(&bad, Path::new("spec.md")).unwrap_err();
+        assert!(matches!(err, ProveSpecError::UnknownDesignRef { .. }));
+    }
+
+    #[test]
+    fn rejects_design_ref_with_no_system_design_at_all() {
+        let bad = VALID.replace(
+            "  - id: REQ-002",
+            "    design_refs: [COMP-nonexistent]\n  - id: REQ-002",
+        );
+        let err = Spec::parse(&bad, Path::new("spec.md")).unwrap_err();
+        assert!(matches!(err, ProveSpecError::UnknownDesignRef { .. }));
     }
 }

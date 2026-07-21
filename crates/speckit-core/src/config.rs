@@ -20,6 +20,12 @@ pub struct Config {
     /// Directory (relative to repo root) the traceability scan walks.
     #[serde(default = "default_scan_root")]
     pub scan_root: String,
+
+    /// Path (relative to repo root) to the JUnit XML report `test_command`
+    /// produces. When set, `verify` reads it after running tests to get a
+    /// real per-requirement pass/fail instead of one whole-suite result.
+    #[serde(default)]
+    pub junit_report_path: Option<String>,
 }
 
 impl Default for Config {
@@ -27,6 +33,7 @@ impl Default for Config {
         Config {
             test_command: None,
             scan_root: default_scan_root(),
+            junit_report_path: None,
         }
     }
 }

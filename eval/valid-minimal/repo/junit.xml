@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="export tests">
+    <testcase name="test_REQ_001_exports_csv" classname="tests.test_export"></testcase>
+  </testsuite>
+</testsuites>

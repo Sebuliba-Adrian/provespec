@@ -32,8 +32,37 @@ pub enum ProveSpecError {
         dep_id: String,
     },
 
+    #[error("requirement {req_id} in spec {spec_id} references unknown design element {design_ref}")]
+    UnknownDesignRef {
+        spec_id: String,
+        req_id: String,
+        design_ref: String,
+    },
+
+    #[error("cannot submit a judge verdict for {req_id} criterion {criterion_index}: it's marked verification: test, which only accepts real test evidence. Change the criterion to verification: judge in the spec if it's genuinely not mechanically testable.")]
+    JudgeNotAllowedForTestCriterion {
+        req_id: String,
+        criterion_index: usize,
+    },
+
+    #[error("{req_id} has no acceptance criterion at index {criterion_index}")]
+    UnknownCriterionIndex {
+        req_id: String,
+        criterion_index: usize,
+    },
+
+    #[error("spec {spec_id} has no requirement {req_id}")]
+    UnknownRequirement { spec_id: String, req_id: String },
+
     #[error("lockfile at {path} is invalid: {source}")]
     LockfileParse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("judge verdict store at {path} is invalid: {source}")]
+    VerdictStoreParse {
         path: PathBuf,
         #[source]
         source: serde_json::Error,
