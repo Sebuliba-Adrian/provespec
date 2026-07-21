@@ -1,0 +1,20 @@
+[package]
+name = "provespec-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+jsonschema.workspace = true
+sha2.workspace = true
+regex.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+walkdir.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

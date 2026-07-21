@@ -1,0 +1,40 @@
+---
+id: {{slug}}
+title: {{title}}
+version: 0.1.0
+status: draft
+
+requirements:
+  - id: REQ-001
+    description: Describe the first requirement in one or two sentences.
+    priority: must   # must | should | could
+    acceptance_criteria:
+      - given: The starting state or precondition.
+        when: The action taken.
+        then: The observable, checkable outcome.
+    depends_on: []
+
+constraints: []
+  # - id: CON-001
+  #   description: e.g. "p95 latency under 200ms"
+  #   category: performance   # performance | security | compliance | other
+
+examples: []
+  # - id: EX-001
+  #   description: A concrete input/output pair.
+  #   input: {}
+  #   output: {}
+
+out_of_scope: []
+  # - "Anything explicitly not covered by this spec."
+---
+
+## Context
+
+Why this spec exists — the problem, motivation, and intended outcome. Prose
+only; not parsed or validated, but read by whoever (human or agent) plans
+and implements against this spec.
+
+## Notes
+
+Anything else worth knowing: prior art, open questions, links.
