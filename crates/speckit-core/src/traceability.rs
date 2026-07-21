@@ -39,6 +39,21 @@ impl TraceabilityMatrix {
     }
 }
 
+/// Every distinct file referenced by any marker in the matrix — "the code
+/// this spec covers." Shared by `lock update`'s `--file` fallback,
+/// `review record`'s source_hash, and `verify`'s review-freshness check, so
+/// all three agree on the same file set instead of resolving it separately.
+pub fn covered_files(matrix: &TraceabilityMatrix) -> Vec<PathBuf> {
+    matrix
+        .covered
+        .values()
+        .flatten()
+        .map(|m| m.file.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Scans `root` for `@spec:REQ-NNN` markers and cross-references them
 /// against `requirement_ids` from the spec under verification.
 pub fn scan(root: &Path, requirement_ids: &BTreeSet<String>) -> std::io::Result<TraceabilityMatrix> {

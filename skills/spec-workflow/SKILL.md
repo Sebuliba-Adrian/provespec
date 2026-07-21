@@ -1,6 +1,6 @@
 ---
 name: spec-workflow
-description: Spec-driven, TDD-enforced development workflow backed by the provespec CLI — write a spec, plan against it (including system design when architecture matters), implement test-first with traceability markers, then run the mechanical verification loop (real per-requirement test evidence + judge round-trip for genuinely subjective criteria) before calling anything done. Use whenever the user asks to build a feature "from a spec," or asks to use ProveSpec/provespec, or when a repo has a specs/ directory with .provespec.yml.
+description: Spec-driven, TDD-enforced development workflow backed by the provespec CLI — write a spec, plan against it (including system design when architecture matters), implement test-first with traceability markers, then run the mechanical verification loop (real per-requirement test evidence, N-of-M independent judge consensus for genuinely subjective criteria, and a mandatory code-review record) before calling anything done. Use whenever the user asks to build a feature "from a spec," or asks to use ProveSpec/provespec, or when a repo has a specs/ directory with .provespec.yml.
 ---
 
 # Spec Workflow
@@ -85,22 +85,42 @@ widget-export`. If no phase is given, ask which one before doing anything.
    `verification: test` with no test evidence at all yet. Go write the test
    — a judge verdict is not an option for these, `provespec judge submit` will
    refuse them.
-4. Work through `needs_judge`: every criterion listed there is
-   `verification: judge` with no verdict recorded yet. Judge it yourself
-   using `templates/judge-prompt.md.tmpl` as a rubric — default to FAIL or
-   UNCERTAIN unless the evidence clearly satisfies the criterion — then run:
+4. Work through `needs_judge`: every entry there is `verification: judge`
+   and not yet resolved, showing progress (e.g. "1/3 submitted"). A single
+   opinion is never enough — `.provespec.yml`'s `judge_consensus` defaults to
+   requiring 3 independent submissions with 2 agreeing. Get genuine
+   independence by spawning separate subagents with the `Agent` tool, one
+   per submission, each given only the requirement, the criterion, and the
+   evidence — **not** each other's reasoning or verdict. Each judges using
+   `templates/judge-prompt.md.tmpl` as a rubric (default to FAIL or
+   UNCERTAIN unless the evidence clearly satisfies the criterion), then you
+   submit each result with a distinct id:
    ```
-   provespec judge submit <slug> <requirement_id> <criterion_index> <pass|fail|uncertain> --justification "..."
+   provespec judge submit <slug> <requirement_id> <criterion_index> <pass|fail|uncertain> --justification "..." --judge-id <id>
    ```
-   `uncertain` scores the same as `fail` — there's no partial credit for an
-   inconclusive judgment.
+   `uncertain` scores the same as `fail` — no partial credit for an
+   inconclusive judgment. Submitting three verdicts yourself under three
+   made-up `--judge-id`s is not independence and defeats the entire point —
+   see the ground rules below.
 5. If the whole-suite test run failed, or drift shows `spec_changed=true`,
    fix the underlying issue (or regenerate) rather than reporting the score
    as-is.
 6. Re-run `provespec verify <slug>` after any of the above until `needs_test`
    and `needs_judge` are both empty and the whole-suite run passes.
-7. Once verification is clean, run `provespec lock update <slug>` to record
-   what was generated. This is what makes future drift detection meaningful.
+7. Run `/code-review` on the diff for this spec (pick an effort level that
+   fits the change) and resolve what it finds. Then record the outcome:
+   ```
+   provespec review record <slug> --status clean --level <level used>
+   ```
+   If findings genuinely don't need fixing, record
+   `--status open --finding "..."` for each instead — but know `lock update`
+   will keep refusing until it's actually `clean`. Don't record `clean` with
+   findings still outstanding.
+8. Once verification is clean and the review is recorded, run
+   `provespec lock update <slug>`. If `require_review_before_lock` is on (the
+   default) and it refuses, follow the exact remedy it prints — usually one
+   of: run `/code-review` and record it, resolve open findings and
+   re-record, or re-review because the code changed since the last record.
 
 ### `report <slug>`
 
@@ -117,6 +137,15 @@ failing, and the overall score. Don't just paste the JSON.
 - Don't mark a criterion `verification: judge` to route around writing a
   test for it. That field is an honesty check on the spec author (you) —
   abusing it defeats the TDD enforcement entirely.
+- Don't fake judge independence. Three verdicts submitted by you, in one
+  pass, under three invented `--judge-id`s is indistinguishable to
+  `provespec` from three genuinely independent opinions — which means the
+  mechanism only works if you actually spawn separate subagents for each
+  one. Skipping that isn't a shortcut, it's just lying to the tool.
+- Don't record `provespec review record --status clean` without actually
+  running `/code-review` and resolving what it found. Same category of
+  honesty gate as the two above — nothing mechanically stops you, but it
+  defeats the reason this step exists.
 - If `.provespec.yml` has no `test_command`/`junit_report_path` configured and
   the target repo clearly has a test suite, ask the user before leaving it
   unconfigured — verification without real test evidence is a materially

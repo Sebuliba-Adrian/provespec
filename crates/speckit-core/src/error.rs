@@ -68,6 +68,13 @@ pub enum ProveSpecError {
         source: serde_json::Error,
     },
 
+    #[error("review record at {path} is invalid: {source}")]
+    ReviewRecordParse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }

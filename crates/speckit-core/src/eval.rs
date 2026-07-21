@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::judge::{self, VerdictStore};
 use crate::lockfile::{self, Lockfile};
+use crate::review::ReviewRecord;
 use crate::spec::Spec;
 use crate::verify;
 
@@ -128,8 +129,9 @@ fn score_case(name: &str, spec: &Spec, repo_dir: &Path, spec_path: &Path, min_sc
     let verdicts = VerdictStore::load(&judge::default_verdict_store_path(spec_dir)).unwrap_or_default();
     let lockfile_path = lockfile::default_lockfile_path(spec_dir);
     let lockfile = if lockfile_path.exists() { Lockfile::load(&lockfile_path).ok() } else { None };
+    let review = ReviewRecord::load(&crate::review::default_review_path(spec_dir)).unwrap_or(None);
 
-    match verify::run(spec, repo_dir, &config, lockfile.as_ref(), &verdicts) {
+    match verify::run(spec, repo_dir, &config, lockfile.as_ref(), &verdicts, review.as_ref()) {
         Ok(report) if report.score + 1e-9 >= min_score => CaseResult {
             case: name.to_string(),
             passed: true,

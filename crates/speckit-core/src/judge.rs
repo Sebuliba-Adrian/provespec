@@ -1,5 +1,6 @@
-//! Judge round-trip: recording an agent's verdict on an acceptance criterion
-//! that can't be resolved by a real test.
+//! Judge round-trip: recording independent verdicts on an acceptance
+//! criterion that can't be resolved by a real test, and resolving them by
+//! N-of-M consensus rather than trusting a single opinion.
 //!
 //! This only accepts verdicts for criteria explicitly marked
 //! `verification: judge` in the spec — see [`crate::spec::VerificationMode`].
@@ -7,12 +8,21 @@
 //! which is the actual TDD enforcement mechanism: the only way to make a
 //! `test`-mode criterion pass is to make a real test pass, not to argue it
 //! into a judge verdict.
+//!
+//! A single submission is never enough by itself — see
+//! [`VerdictStore::consensus`] and [`crate::config::JudgeConsensusConfig`].
+//! Getting genuine independence out of that requires the caller to actually
+//! gather distinct opinions (e.g. separate subagents that don't see each
+//! other's reasoning); nothing here can verify that the `judge_id`s passed
+//! in reflect real independence rather than one agent submitting three
+//! times under different names.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::JudgeConsensusConfig;
 use crate::error::{Result, ProveSpecError};
 use crate::spec::{Spec, VerificationMode};
 
@@ -39,14 +49,26 @@ impl Verdict {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JudgeVerdict {
+    pub judge_id: String,
     pub verdict: Verdict,
     pub justification: String,
     pub judged_at: String,
 }
 
+/// The outcome of resolving every submission recorded for one criterion
+/// against a [`JudgeConsensusConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consensus {
+    /// Fewer than `of` submissions exist yet — still ungraded.
+    NotEnough { received: usize, of: usize },
+    /// `of` (or more) submissions exist; `verdict` is `Pass` iff at least
+    /// `required` of them were `Pass`, otherwise `Fail`.
+    Resolved { verdict: Verdict, agree: usize, of: usize },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(transparent)]
-pub struct VerdictStore(BTreeMap<String, BTreeMap<usize, JudgeVerdict>>);
+pub struct VerdictStore(BTreeMap<String, BTreeMap<usize, Vec<JudgeVerdict>>>);
 
 impl VerdictStore {
     pub fn load(path: &Path) -> Result<VerdictStore> {
@@ -77,17 +99,43 @@ impl VerdictStore {
         })
     }
 
-    pub fn get(&self, req_id: &str, criterion_index: usize) -> Option<&JudgeVerdict> {
-        self.0.get(req_id)?.get(&criterion_index)
+    pub fn submissions(&self, req_id: &str, criterion_index: usize) -> &[JudgeVerdict] {
+        self.0
+            .get(req_id)
+            .and_then(|c| c.get(&criterion_index))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Resolves every submission recorded for (req_id, criterion_index)
+    /// against `cfg`. `None` if there are zero submissions at all.
+    pub fn consensus(&self, req_id: &str, criterion_index: usize, cfg: &JudgeConsensusConfig) -> Option<Consensus> {
+        let submissions = self.submissions(req_id, criterion_index);
+        if submissions.is_empty() {
+            return None;
+        }
+        if submissions.len() < cfg.of {
+            return Some(Consensus::NotEnough {
+                received: submissions.len(),
+                of: cfg.of,
+            });
+        }
+        let agree = submissions.iter().filter(|v| v.verdict == Verdict::Pass).count();
+        let verdict = if agree >= cfg.required { Verdict::Pass } else { Verdict::Fail };
+        Some(Consensus::Resolved { verdict, agree, of: cfg.of })
     }
 
     /// Records a verdict, after validating the (requirement, criterion)
     /// exists and is actually opted into judge-based resolution.
+    /// Resubmitting the same `judge_id` overwrites — a correction, not a
+    /// new independent vote — a fresh `judge_id` accumulates instead.
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &mut self,
         spec: &Spec,
         req_id: &str,
         criterion_index: usize,
+        judge_id: String,
         verdict: Verdict,
         justification: String,
         now: String,
@@ -115,20 +163,27 @@ impl VerdictStore {
             });
         }
 
-        self.0.entry(req_id.to_string()).or_default().insert(
-            criterion_index,
-            JudgeVerdict {
-                verdict,
-                justification,
-                judged_at: now,
-            },
-        );
+        let entry = JudgeVerdict {
+            judge_id: judge_id.clone(),
+            verdict,
+            justification,
+            judged_at: now,
+        };
+        let list = self.0.entry(req_id.to_string()).or_default().entry(criterion_index).or_default();
+        match list.iter_mut().find(|v| v.judge_id == judge_id) {
+            Some(existing) => *existing = entry,
+            None => list.push(entry),
+        }
         Ok(())
     }
 }
 
 pub fn default_verdict_store_path(spec_dir: &Path) -> PathBuf {
     spec_dir.join("judge").join("verdicts.json")
+}
+
+pub fn next_judge_id(store: &VerdictStore, req_id: &str, criterion_index: usize) -> String {
+    format!("judge-{}", store.submissions(req_id, criterion_index).len() + 1)
 }
 
 #[cfg(test)]
@@ -158,6 +213,10 @@ requirements:
 ---
 "#;
 
+    fn cfg_2_of_3() -> JudgeConsensusConfig {
+        JudgeConsensusConfig { required: 2, of: 3 }
+    }
+
     #[test]
     fn submit_and_reload_roundtrips() {
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
@@ -166,14 +225,15 @@ requirements:
 
         let mut store = VerdictStore::default();
         store
-            .submit(&spec, "REQ-001", 1, Verdict::Pass, "looks fine".into(), "2026-01-01T00:00:00Z".into())
+            .submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "looks fine".into(), "2026-01-01T00:00:00Z".into())
             .unwrap();
         store.save(&path).unwrap();
 
         let reloaded = VerdictStore::load(&path).unwrap();
-        let v = reloaded.get("REQ-001", 1).unwrap();
-        assert_eq!(v.verdict, Verdict::Pass);
-        assert_eq!(v.justification, "looks fine");
+        let subs = reloaded.submissions("REQ-001", 1);
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].verdict, Verdict::Pass);
+        assert_eq!(subs[0].justification, "looks fine");
     }
 
     #[test]
@@ -181,7 +241,7 @@ requirements:
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
         let mut store = VerdictStore::default();
         let err = store
-            .submit(&spec, "REQ-001", 0, Verdict::Pass, "nope".into(), "2026-01-01T00:00:00Z".into())
+            .submit(&spec, "REQ-001", 0, "judge-1".into(), Verdict::Pass, "nope".into(), "2026-01-01T00:00:00Z".into())
             .unwrap_err();
         assert!(matches!(err, ProveSpecError::JudgeNotAllowedForTestCriterion { .. }));
     }
@@ -192,13 +252,84 @@ requirements:
         let mut store = VerdictStore::default();
 
         let err = store
-            .submit(&spec, "REQ-999", 0, Verdict::Pass, "x".into(), "now".into())
+            .submit(&spec, "REQ-999", 0, "judge-1".into(), Verdict::Pass, "x".into(), "now".into())
             .unwrap_err();
         assert!(matches!(err, ProveSpecError::UnknownRequirement { .. }));
 
         let err = store
-            .submit(&spec, "REQ-001", 99, Verdict::Pass, "x".into(), "now".into())
+            .submit(&spec, "REQ-001", 99, "judge-1".into(), Verdict::Pass, "x".into(), "now".into())
             .unwrap_err();
         assert!(matches!(err, ProveSpecError::UnknownCriterionIndex { .. }));
+    }
+
+    #[test]
+    fn consensus_none_with_zero_submissions() {
+        let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
+        let store = VerdictStore::default();
+        let _ = &spec;
+        assert_eq!(store.consensus("REQ-001", 1, &cfg_2_of_3()), None);
+    }
+
+    #[test]
+    fn consensus_not_enough_below_of() {
+        let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
+        let mut store = VerdictStore::default();
+        store
+            .submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "x".into(), "now".into())
+            .unwrap();
+        assert_eq!(
+            store.consensus("REQ-001", 1, &cfg_2_of_3()),
+            Some(Consensus::NotEnough { received: 1, of: 3 })
+        );
+    }
+
+    #[test]
+    fn consensus_resolves_pass_at_required_agreement() {
+        let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
+        let mut store = VerdictStore::default();
+        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
+        store.submit(&spec, "REQ-001", 1, "judge-2".into(), Verdict::Fail, "x".into(), "now".into()).unwrap();
+        store.submit(&spec, "REQ-001", 1, "judge-3".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
+
+        assert_eq!(
+            store.consensus("REQ-001", 1, &cfg_2_of_3()),
+            Some(Consensus::Resolved { verdict: Verdict::Pass, agree: 2, of: 3 })
+        );
+    }
+
+    #[test]
+    fn consensus_resolves_fail_below_required_agreement() {
+        let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
+        let mut store = VerdictStore::default();
+        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
+        store.submit(&spec, "REQ-001", 1, "judge-2".into(), Verdict::Fail, "x".into(), "now".into()).unwrap();
+        store.submit(&spec, "REQ-001", 1, "judge-3".into(), Verdict::Uncertain, "x".into(), "now".into()).unwrap();
+
+        assert_eq!(
+            store.consensus("REQ-001", 1, &cfg_2_of_3()),
+            Some(Consensus::Resolved { verdict: Verdict::Fail, agree: 1, of: 3 })
+        );
+    }
+
+    #[test]
+    fn resubmitting_same_judge_id_overwrites_not_accumulates() {
+        let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
+        let mut store = VerdictStore::default();
+        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Fail, "first take".into(), "now".into()).unwrap();
+        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "corrected".into(), "later".into()).unwrap();
+
+        let subs = store.submissions("REQ-001", 1);
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].verdict, Verdict::Pass);
+        assert_eq!(subs[0].justification, "corrected");
+    }
+
+    #[test]
+    fn next_judge_id_increments() {
+        let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
+        let mut store = VerdictStore::default();
+        assert_eq!(next_judge_id(&store, "REQ-001", 1), "judge-1");
+        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
+        assert_eq!(next_judge_id(&store, "REQ-001", 1), "judge-2");
     }
 }

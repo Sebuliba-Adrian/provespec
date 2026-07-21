@@ -1,7 +1,7 @@
 //! Orchestrates the verification loop: structural validation, traceability
-//! scan, per-criterion verification (JUnit evidence, judge verdicts, or a
-//! legacy marker-based fallback), design-ref coverage, and drift check,
-//! combined into a single score.
+//! scan, per-criterion verification (JUnit evidence, N-of-M judge
+//! consensus, or a legacy marker-based fallback), design-ref coverage,
+//! review freshness, and drift check, combined into a single score.
 //!
 //! The core accuracy fix over the original coverage-ratio approach: a
 //! marker existing somewhere no longer counts as "verified." Every
@@ -11,11 +11,12 @@
 //! 1. JUnit evidence (`config.junit_report_path`), matched to a requirement
 //!    by substring on test name/classname — real, framework-agnostic,
 //!    per-requirement pass/fail.
-//! 2. A judge verdict from `judge/verdicts.json` — only for criteria
+//! 2. Judge consensus from `judge/verdicts.json` — only for criteria
 //!    explicitly marked `verification: judge` in the spec (see
 //!    [`crate::spec::VerificationMode`]); this is the actual TDD
 //!    enforcement mechanism, since a `test`-mode criterion can never be
-//!    resolved this way.
+//!    resolved this way. A single submission is never enough — see
+//!    [`crate::judge::Consensus`].
 //! 3. A legacy fallback for repos with no JUnit output configured: a
 //!    traceability marker in a test-looking path, combined with the
 //!    whole-suite `test_command` result. Weaker signal, kept only so those
@@ -29,9 +30,10 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::judge::{Verdict, VerdictStore};
+use crate::judge::{Consensus, Verdict, VerdictStore};
 use crate::junit::{self, JUnitCase};
-use crate::lockfile::{DriftReport, Lockfile};
+use crate::lockfile::{self, DriftReport, Lockfile};
+use crate::review::ReviewRecord;
 use crate::spec::{Spec, VerificationMode};
 use crate::traceability::{self, TraceabilityMatrix};
 
@@ -50,7 +52,7 @@ pub struct TestRunResult {
 #[serde(tag = "source")]
 pub enum VerifiedBy {
     Test { passed: bool },
-    Judge { verdict: Verdict, justification: String },
+    Judge { verdict: Verdict, agree: usize, of: usize },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,17 +103,38 @@ pub struct CriterionRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeedsJudgeEntry {
+    pub criterion: CriterionRef,
+    pub submissions_received: usize,
+    pub submissions_needed: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ReviewState {
+    /// No `review.json` exists for this spec at all.
+    Missing,
+    /// A record exists but reported open findings.
+    Open,
+    /// A record exists and was clean, but the covered code has changed since.
+    Stale,
+    /// A record exists, is clean, and matches the current code exactly.
+    Fresh,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoreBreakdown {
     pub structural_weight: f64,
     pub implementation_coverage_weight: f64,
     pub verification_weight: f64,
     pub design_coverage_weight: f64,
     pub drift_weight: f64,
+    pub review_weight: f64,
     pub structural_score: f64,
     pub implementation_coverage_score: f64,
     pub verification_score: f64,
     pub design_coverage_score: Option<f64>,
     pub drift_score: Option<f64>,
+    pub review_score: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,9 +147,10 @@ pub struct VerifyReport {
     pub verification_ratio: f64,
     pub design_coverage_ratio: Option<f64>,
     pub needs_test: Vec<CriterionRef>,
-    pub needs_judge: Vec<CriterionRef>,
+    pub needs_judge: Vec<NeedsJudgeEntry>,
     pub test_result: Option<TestRunResult>,
     pub drift: Option<DriftReport>,
+    pub review_state: ReviewState,
     pub score: f64,
     pub score_breakdown: ScoreBreakdown,
 }
@@ -137,6 +161,7 @@ pub fn run(
     config: &Config,
     lockfile: Option<&Lockfile>,
     verdicts: &VerdictStore,
+    review: Option<&ReviewRecord>,
 ) -> std::io::Result<VerifyReport> {
     let scan_root = repo_root.join(&config.scan_root);
     let requirement_ids = spec.requirement_ids().into_iter().collect();
@@ -167,11 +192,38 @@ pub fn run(
 
             let verified_by = if let Some(passed) = junit_verdict {
                 Some(VerifiedBy::Test { passed })
-            } else if let Some(judge_verdict) = verdicts.get(&req.id, idx).filter(|_| ac.verification == VerificationMode::Judge) {
-                Some(VerifiedBy::Judge {
-                    verdict: judge_verdict.verdict,
-                    justification: judge_verdict.justification.clone(),
-                })
+            } else if ac.verification == VerificationMode::Judge {
+                match verdicts.consensus(&req.id, idx, &config.judge_consensus) {
+                    Some(Consensus::Resolved { verdict, agree, of }) => Some(VerifiedBy::Judge { verdict, agree, of }),
+                    Some(Consensus::NotEnough { received, of }) => {
+                        needs_judge.push(NeedsJudgeEntry {
+                            criterion: CriterionRef {
+                                requirement_id: req.id.clone(),
+                                criterion_index: idx,
+                                given: ac.given.clone(),
+                                when: ac.when.clone(),
+                                then: ac.then.clone(),
+                            },
+                            submissions_received: received,
+                            submissions_needed: of,
+                        });
+                        None
+                    }
+                    None => {
+                        needs_judge.push(NeedsJudgeEntry {
+                            criterion: CriterionRef {
+                                requirement_id: req.id.clone(),
+                                criterion_index: idx,
+                                given: ac.given.clone(),
+                                when: ac.when.clone(),
+                                then: ac.then.clone(),
+                            },
+                            submissions_received: 0,
+                            submissions_needed: config.judge_consensus.of,
+                        });
+                        None
+                    }
+                }
             } else if legacy_test_backed {
                 test_result.as_ref().map(|t| VerifiedBy::Test { passed: t.passed })
             } else {
@@ -188,11 +240,8 @@ pub fn run(
                 verified_by,
             };
 
-            if outcome.verified_by.is_none() {
-                match ac.verification {
-                    VerificationMode::Test => needs_test.push(outcome.as_ref()),
-                    VerificationMode::Judge => needs_judge.push(outcome.as_ref()),
-                }
+            if outcome.verified_by.is_none() && ac.verification == VerificationMode::Test {
+                needs_test.push(outcome.as_ref());
             }
             criteria.push(outcome);
         }
@@ -211,12 +260,22 @@ pub fn run(
 
     let drift = lockfile.map(|lf| lf.check_drift(spec, repo_root));
 
-    let breakdown = score(implementation_coverage_ratio, verification_ratio, design_coverage_ratio, &drift);
+    let covered_files = traceability::covered_files(&traceability);
+    let current_source_hash = lockfile::combined_hash(repo_root, &covered_files)?;
+    let review_state = match review {
+        None => ReviewState::Missing,
+        Some(r) if r.is_fresh(&current_source_hash) => ReviewState::Fresh,
+        Some(r) if r.source_hash == current_source_hash => ReviewState::Open,
+        Some(_) => ReviewState::Stale,
+    };
+
+    let breakdown = score(implementation_coverage_ratio, verification_ratio, design_coverage_ratio, &drift, review_state);
     let total = breakdown.structural_score * breakdown.structural_weight
         + breakdown.implementation_coverage_score * breakdown.implementation_coverage_weight
         + breakdown.verification_score * breakdown.verification_weight
         + breakdown.design_coverage_score.unwrap_or(0.0) * breakdown.design_coverage_weight
-        + breakdown.drift_score.unwrap_or(0.0) * breakdown.drift_weight;
+        + breakdown.drift_score.unwrap_or(0.0) * breakdown.drift_weight
+        + breakdown.review_score.unwrap_or(0.0) * breakdown.review_weight;
 
     Ok(VerifyReport {
         spec_id: spec.id.clone(),
@@ -230,6 +289,7 @@ pub fn run(
         needs_judge,
         test_result,
         drift,
+        review_state,
         score: total,
         score_breakdown: breakdown,
     })
@@ -277,21 +337,29 @@ fn run_test_command(cmd: &str, repo_root: &Path) -> TestRunResult {
 }
 
 /// Weights renormalize across whichever signals are actually available:
-/// design coverage only counts when the spec uses `system_design`, and
-/// drift only counts once a `spec.lock` exists.
+/// design coverage only counts when the spec uses `system_design`, drift
+/// only counts once a `spec.lock` exists, and review only counts once a
+/// `review.json` exists (`ReviewState::Missing` excludes it the same way).
 fn score(
     implementation_coverage_ratio: f64,
     verification_ratio: f64,
     design_coverage_ratio: Option<f64>,
     drift: &Option<DriftReport>,
+    review_state: ReviewState,
 ) -> ScoreBreakdown {
     const STRUCTURAL: f64 = 0.10;
-    const IMPLEMENTATION: f64 = 0.15;
-    const VERIFICATION: f64 = 0.45;
-    const DESIGN: f64 = 0.15;
-    const DRIFT: f64 = 0.15;
+    const IMPLEMENTATION: f64 = 0.10;
+    const VERIFICATION: f64 = 0.40;
+    const DESIGN: f64 = 0.10;
+    const DRIFT: f64 = 0.10;
+    const REVIEW: f64 = 0.20;
 
     let drift_score = drift.as_ref().map(|d| if d.is_clean() { 1.0 } else { 0.0 });
+    let review_score = match review_state {
+        ReviewState::Missing => None,
+        ReviewState::Fresh => Some(1.0),
+        ReviewState::Open | ReviewState::Stale => Some(0.0),
+    };
 
     let mut total_weight = STRUCTURAL + IMPLEMENTATION + VERIFICATION;
     if design_coverage_ratio.is_some() {
@@ -299,6 +367,9 @@ fn score(
     }
     if drift_score.is_some() {
         total_weight += DRIFT;
+    }
+    if review_score.is_some() {
+        total_weight += REVIEW;
     }
 
     let norm = |w: f64| w / total_weight;
@@ -309,10 +380,12 @@ fn score(
         verification_weight: norm(VERIFICATION),
         design_coverage_weight: if design_coverage_ratio.is_some() { norm(DESIGN) } else { 0.0 },
         drift_weight: if drift_score.is_some() { norm(DRIFT) } else { 0.0 },
+        review_weight: if review_score.is_some() { norm(REVIEW) } else { 0.0 },
         structural_score: 1.0,
         implementation_coverage_score: implementation_coverage_ratio,
         verification_score: verification_ratio,
         design_coverage_score: design_coverage_ratio,
         drift_score,
+        review_score,
     }
 }

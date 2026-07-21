@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use provespec_core::config::Config;
+use provespec_core::config::{Config, JudgeConsensusConfig};
 use provespec_core::judge::{Verdict, VerdictStore};
 use provespec_core::spec::Spec;
 use provespec_core::verify::{self, VerifiedBy};
@@ -61,9 +61,19 @@ fn junit_fixture(dir: &Path) {
 
 fn config_with_junit() -> Config {
     Config {
-        test_command: None,
-        scan_root: ".".to_string(),
         junit_report_path: Some("junit.xml".to_string()),
+        ..Config::default()
+    }
+}
+
+/// A single submission resolves a criterion — isolates "does a judge verdict
+/// propagate into VerifiedBy::Judge correctly" from the N-of-M counting
+/// logic itself, which has its own dedicated coverage in `judge.rs` and in
+/// `judge_consensus_requires_multiple_agreeing_submissions` below.
+fn config_with_junit_and_single_shot_judge() -> Config {
+    Config {
+        judge_consensus: JudgeConsensusConfig { required: 1, of: 1 },
+        ..config_with_junit()
     }
 }
 
@@ -75,7 +85,7 @@ fn junit_evidence_resolves_test_mode_criteria() {
     let config = config_with_junit();
     let verdicts = VerdictStore::default();
 
-    let report = verify::run(&spec, dir.path(), &config, None, &verdicts).unwrap();
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
 
     let req1 = report.criteria.iter().find(|c| c.requirement_id == "REQ-001").unwrap();
     assert!(matches!(req1.verified_by, Some(VerifiedBy::Test { passed: true })));
@@ -91,17 +101,17 @@ fn judge_verdicts_resolve_judge_mode_criteria_when_no_junit_match() {
     let dir = tempdir().unwrap();
     junit_fixture(dir.path()); // has no REQ-003 cases, so falls through to judge
     let spec = Spec::parse(SPEC, Path::new("spec.md")).unwrap();
-    let config = config_with_junit();
+    let config = config_with_junit_and_single_shot_judge();
 
     let mut verdicts = VerdictStore::default();
     verdicts
-        .submit(&spec, "REQ-003", 0, Verdict::Pass, "measured, fine".into(), "2026-01-01T00:00:00Z".into())
+        .submit(&spec, "REQ-003", 0, "judge-1".into(), Verdict::Pass, "measured, fine".into(), "2026-01-01T00:00:00Z".into())
         .unwrap();
     verdicts
-        .submit(&spec, "REQ-003", 1, Verdict::Uncertain, "can't tell".into(), "2026-01-01T00:00:00Z".into())
+        .submit(&spec, "REQ-003", 1, "judge-1".into(), Verdict::Uncertain, "can't tell".into(), "2026-01-01T00:00:00Z".into())
         .unwrap();
 
-    let report = verify::run(&spec, dir.path(), &config, None, &verdicts).unwrap();
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
 
     let c0 = report
         .criteria
@@ -116,10 +126,46 @@ fn judge_verdicts_resolve_judge_mode_criteria_when_no_junit_match() {
         .iter()
         .find(|c| c.requirement_id == "REQ-003" && c.criterion_index == 1)
         .unwrap();
-    assert!(matches!(&c1.verified_by, Some(VerifiedBy::Judge { verdict: Verdict::Uncertain, .. })));
+    assert!(matches!(&c1.verified_by, Some(VerifiedBy::Judge { verdict: Verdict::Fail, .. }))); // Uncertain resolves as Fail
     assert_eq!(c1.score(), 0.0);
 
     assert!(report.needs_judge.is_empty());
+}
+
+#[test]
+fn judge_consensus_requires_multiple_agreeing_submissions() {
+    let dir = tempdir().unwrap();
+    let spec = Spec::parse(SPEC, Path::new("spec.md")).unwrap();
+    let config = Config::default(); // default judge_consensus: 2-of-3
+    let mut verdicts = VerdictStore::default();
+
+    // 1 of 3: not enough yet
+    verdicts
+        .submit(&spec, "REQ-003", 0, "judge-1".into(), Verdict::Pass, "x".into(), "now".into())
+        .unwrap();
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
+    let entry = report.needs_judge.iter().find(|e| e.criterion.requirement_id == "REQ-003" && e.criterion.criterion_index == 0).unwrap();
+    assert_eq!(entry.submissions_received, 1);
+    assert_eq!(entry.submissions_needed, 3);
+
+    // 2 of 3, disagreeing: still not enough
+    verdicts
+        .submit(&spec, "REQ-003", 0, "judge-2".into(), Verdict::Fail, "x".into(), "now".into())
+        .unwrap();
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
+    assert!(report.needs_judge.iter().any(|e| e.criterion.requirement_id == "REQ-003" && e.criterion.criterion_index == 0));
+
+    // 3 of 3, 2 agreeing Pass: resolves as Pass
+    verdicts
+        .submit(&spec, "REQ-003", 0, "judge-3".into(), Verdict::Pass, "x".into(), "now".into())
+        .unwrap();
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
+    let c0 = report
+        .criteria
+        .iter()
+        .find(|c| c.requirement_id == "REQ-003" && c.criterion_index == 0)
+        .unwrap();
+    assert!(matches!(&c0.verified_by, Some(VerifiedBy::Judge { verdict: Verdict::Pass, agree: 2, of: 3 })));
 }
 
 #[test]
@@ -130,13 +176,13 @@ fn ungraded_criteria_are_reported_separately_by_mode() {
     let config = Config::default();
     let verdicts = VerdictStore::default();
 
-    let report = verify::run(&spec, dir.path(), &config, None, &verdicts).unwrap();
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
 
     // REQ-001 and REQ-002 are `test` mode with no evidence at all -> needs_test
     assert!(report.needs_test.iter().any(|c| c.requirement_id == "REQ-001"));
     assert!(report.needs_test.iter().any(|c| c.requirement_id == "REQ-002"));
     // REQ-003's two `judge` mode criteria have no verdict -> needs_judge
-    assert_eq!(report.needs_judge.iter().filter(|c| c.requirement_id == "REQ-003").count(), 2);
+    assert_eq!(report.needs_judge.iter().filter(|e| e.criterion.requirement_id == "REQ-003").count(), 2);
 
     // every criterion in this report is ungraded, so verification_ratio is 0
     assert_eq!(report.verification_ratio, 0.0);
@@ -149,7 +195,7 @@ fn design_coverage_only_counted_when_system_design_present() {
     let config = Config::default();
     let verdicts = VerdictStore::default();
 
-    let report = verify::run(&spec, dir.path(), &config, None, &verdicts).unwrap();
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
     assert!(report.design_coverage_ratio.is_none());
     assert_eq!(report.score_breakdown.design_coverage_weight, 0.0);
 
@@ -174,7 +220,52 @@ system_design:
 ---
 "#;
     let spec2 = Spec::parse(WITH_DESIGN, Path::new("spec.md")).unwrap();
-    let report2 = verify::run(&spec2, dir.path(), &config, None, &verdicts).unwrap();
+    let report2 = verify::run(&spec2, dir.path(), &config, None, &verdicts, None).unwrap();
     assert_eq!(report2.design_coverage_ratio, Some(1.0));
     assert!(report2.score_breakdown.design_coverage_weight > 0.0);
+}
+
+#[test]
+fn review_score_only_counted_when_review_record_present_and_tracks_freshness() {
+    use provespec_core::review::{ReviewRecord, ReviewStatus};
+    use provespec_core::traceability;
+    use provespec_core::lockfile::combined_hash;
+
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("export.py"), "# @spec:REQ-001\n").unwrap();
+    let spec = Spec::parse(SPEC, Path::new("spec.md")).unwrap();
+    let config = Config::default();
+    let verdicts = VerdictStore::default();
+
+    // no review record at all
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
+    assert_eq!(report.score_breakdown.review_weight, 0.0);
+    assert!(report.score_breakdown.review_score.is_none());
+
+    // compute the real current hash the same way verify does, so the fresh case is genuinely fresh
+    let ids = spec.requirement_ids().into_iter().collect();
+    let matrix = traceability::scan(dir.path(), &ids).unwrap();
+    let files = traceability::covered_files(&matrix);
+    let hash = combined_hash(dir.path(), &files).unwrap();
+
+    let fresh = ReviewRecord {
+        status: ReviewStatus::Clean,
+        level: "high".to_string(),
+        reviewed_at: "now".to_string(),
+        findings: vec![],
+        source_hash: hash,
+    };
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, Some(&fresh)).unwrap();
+    assert_eq!(report.score_breakdown.review_score, Some(1.0));
+    assert!(report.score_breakdown.review_weight > 0.0);
+
+    let stale = ReviewRecord {
+        status: ReviewStatus::Clean,
+        level: "high".to_string(),
+        reviewed_at: "now".to_string(),
+        findings: vec![],
+        source_hash: "not-the-real-hash".to_string(),
+    };
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, Some(&stale)).unwrap();
+    assert_eq!(report.score_breakdown.review_score, Some(0.0));
 }

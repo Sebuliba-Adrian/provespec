@@ -121,6 +121,30 @@ pub fn hash_file(path: &Path) -> std::io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// A single hash over a whole set of files — sorted (relative path, content
+/// hash) pairs hashed together, so it changes if any file's content changes
+/// OR the file set itself changes (a file added or removed). Used by
+/// `review::ReviewRecord` to fingerprint "the code this spec covers, at the
+/// moment it was reviewed."
+pub fn combined_hash(repo_root: &Path, files: &[PathBuf]) -> std::io::Result<String> {
+    let mut entries = Vec::with_capacity(files.len());
+    for path in files {
+        let hash = hash_file(path)?;
+        let rel = path.strip_prefix(repo_root).unwrap_or(path).to_string_lossy().to_string();
+        entries.push((rel, hash));
+    }
+    entries.sort();
+
+    let mut hasher = Sha256::new();
+    for (rel, hash) in &entries {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 pub fn default_lockfile_path(spec_dir: &Path) -> PathBuf {
     spec_dir.join("spec.lock")
 }

@@ -3,9 +3,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use provespec_core::config::Config;
-use provespec_core::judge::{self, Verdict, VerdictStore};
-use provespec_core::lockfile::Lockfile;
+use provespec_core::judge::{self, Consensus, Verdict, VerdictStore};
+use provespec_core::lockfile::{self, Lockfile};
+use provespec_core::review::{self, ReviewRecord, ReviewStatus};
 use provespec_core::spec::{resolve_spec_path, Spec};
+use provespec_core::traceability;
 use provespec_core::{eval, scaffold, verify};
 
 #[derive(Parser)]
@@ -58,6 +60,12 @@ enum Command {
         #[command(subcommand)]
         action: EvalAction,
     },
+
+    /// Code review record commands.
+    Review {
+        #[command(subcommand)]
+        action: ReviewAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -99,6 +107,11 @@ enum JudgeAction {
         verdict: String,
         #[arg(long, default_value = "")]
         justification: String,
+        /// Distinguishes independent submissions — a fresh id accumulates
+        /// as a new vote, resubmitting the same id overwrites/corrects it.
+        /// Auto-assigned (judge-1, judge-2, ...) if omitted.
+        #[arg(long)]
+        judge_id: Option<String>,
     },
 }
 
@@ -108,6 +121,25 @@ enum EvalAction {
     Run {
         #[arg(long, default_value = "eval")]
         eval_dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReviewAction {
+    /// Record the outcome of a code-review pass (e.g. via /code-review) for
+    /// a spec. `provespec lock update` refuses to run without a clean, fresh
+    /// record when `require_review_before_lock` is set (the default).
+    Record {
+        spec: String,
+        /// clean | open
+        #[arg(long)]
+        status: String,
+        /// Free-form — e.g. the effort level the review ran at.
+        #[arg(long)]
+        level: String,
+        /// Repeatable. Required (and only allowed) when --status open.
+        #[arg(long = "finding")]
+        findings: Vec<String>,
     },
 }
 
@@ -138,10 +170,14 @@ fn main() -> Result<()> {
                 criterion_index,
                 verdict,
                 justification,
-            } => cmd_judge_submit(&repo_root, &spec, &requirement_id, criterion_index, &verdict, justification),
+                judge_id,
+            } => cmd_judge_submit(&repo_root, &spec, &requirement_id, criterion_index, &verdict, justification, judge_id),
         },
         Command::Eval { action } => match action {
             EvalAction::Run { eval_dir } => cmd_eval_run(&repo_root, &eval_dir),
+        },
+        Command::Review { action } => match action {
+            ReviewAction::Record { spec, status, level, findings } => cmd_review_record(&repo_root, &spec, &status, level, findings),
         },
     }
 }
@@ -181,6 +217,17 @@ fn spec_dir_for(repo_root: &Path, spec_path: &Path) -> PathBuf {
     spec_path.parent().unwrap_or(repo_root).to_path_buf()
 }
 
+/// The file set "this spec covers": every file the traceability scan found
+/// a `@spec:REQ-NNN` marker in for one of this spec's requirements. Shared
+/// by `lock update`'s `--file` fallback and `review record`'s source_hash,
+/// so both agree on the same files.
+fn resolve_covered_files(repo_root: &Path, spec: &Spec, config: &Config) -> std::io::Result<Vec<PathBuf>> {
+    let scan_root = repo_root.join(&config.scan_root);
+    let ids = spec.requirement_ids().into_iter().collect();
+    let matrix = traceability::scan(&scan_root, &ids)?;
+    Ok(traceability::covered_files(&matrix))
+}
+
 fn cmd_verify(repo_root: &Path, spec_arg: &str) -> Result<()> {
     let spec_path = resolve_spec_path(repo_root, spec_arg);
     let spec = match Spec::load(&spec_path) {
@@ -200,8 +247,9 @@ fn cmd_verify(repo_root: &Path, spec_arg: &str) -> Result<()> {
         None
     };
     let verdicts = VerdictStore::load(&judge::default_verdict_store_path(&spec_dir))?;
+    let review_record = ReviewRecord::load(&review::default_review_path(&spec_dir))?;
 
-    let report = verify::run(&spec, repo_root, &config, lockfile.as_ref(), &verdicts)
+    let report = verify::run(&spec, repo_root, &config, lockfile.as_ref(), &verdicts, review_record.as_ref())
         .with_context(|| "verification scan failed")?;
 
     let report_path = spec_dir.join("verify-report.json");
@@ -265,6 +313,12 @@ fn print_report_summary(report: &verify::VerifyReport) {
         ),
         None => println!("Drift: no spec.lock yet (run `provespec lock update` after implementing)"),
     }
+    match report.review_state {
+        verify::ReviewState::Missing => println!("Review: no review.json yet (run `provespec review record` after /code-review)"),
+        verify::ReviewState::Open => println!("Review: open findings recorded — resolve them and re-record as clean"),
+        verify::ReviewState::Stale => println!("Review: stale — code changed since the last clean review, re-review and re-record"),
+        verify::ReviewState::Fresh => println!("Review: clean and up to date"),
+    }
     println!("Score: {:.1}%", report.score * 100.0);
 
     if !report.needs_test.is_empty() {
@@ -274,11 +328,14 @@ fn print_report_summary(report: &verify::VerifyReport) {
         }
     }
     if !report.needs_judge.is_empty() {
-        println!("\nNeeds a judge verdict ({}):", report.needs_judge.len());
-        for c in &report.needs_judge {
+        println!("\nNeeds judge consensus ({}):", report.needs_judge.len());
+        for e in &report.needs_judge {
+            let c = &e.criterion;
             println!(
-                "  {} [{}]: given {} when {} then {} -- run: provespec judge submit {} {} {} <pass|fail|uncertain> --justification \"...\"",
-                c.requirement_id, c.criterion_index, c.given, c.when, c.then, report.spec_id, c.requirement_id, c.criterion_index
+                "  {} [{}]: given {} when {} then {} -- {}/{} submitted -- run: provespec judge submit {} {} {} <pass|fail|uncertain> --justification \"...\" --judge-id <id>",
+                c.requirement_id, c.criterion_index, c.given, c.when, c.then,
+                e.submissions_received, e.submissions_needed,
+                report.spec_id, c.requirement_id, c.criterion_index
             );
         }
     }
@@ -294,29 +351,57 @@ fn cmd_lock_update(
     let spec_path = resolve_spec_path(repo_root, spec_arg);
     let spec = Spec::load(&spec_path)?;
     let spec_dir = spec_dir_for(repo_root, &spec_path);
+    let config = Config::load(&Config::default_path(repo_root))?;
 
     let resolved_files = if !files.is_empty() {
         files.into_iter().map(|f| repo_root.join(f)).collect::<Vec<_>>()
     } else {
-        let config = Config::load(&Config::default_path(repo_root))?;
-        let scan_root = repo_root.join(&config.scan_root);
-        let ids = spec.requirement_ids().into_iter().collect();
-        let matrix = provespec_core::traceability::scan(&scan_root, &ids)?;
-        matrix
-            .covered
-            .values()
-            .flatten()
-            .map(|m| m.file.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        resolve_covered_files(repo_root, &spec, &config)?
     };
+
+    if config.require_review_before_lock {
+        check_review_gate(repo_root, &spec, &spec_dir, &resolved_files)?;
+    }
 
     let generated_at = chrono::Utc::now().to_rfc3339();
     let lockfile = Lockfile::new(&spec, template_version, model, generated_at, repo_root, &resolved_files)?;
     let path = provespec_core::lockfile::default_lockfile_path(&spec_dir);
     lockfile.save(&path)?;
     println!("Wrote {} ({} files hashed)", path.display(), lockfile.generated_files.len());
+    Ok(())
+}
+
+/// Hard-refuses `lock update` without a clean, fresh `review.json`. Named
+/// remedies in each error are deliberate — the point of a mechanical gate
+/// is that the agent knows exactly what to run next, not just that it's
+/// blocked.
+fn check_review_gate(repo_root: &Path, spec: &Spec, spec_dir: &Path, covered_files: &[PathBuf]) -> Result<()> {
+    let review_path = review::default_review_path(spec_dir);
+    let record = ReviewRecord::load(&review_path)?;
+
+    let record = record.ok_or_else(|| {
+        anyhow::anyhow!(
+            "no review record for {} at {}.\nRun /code-review, resolve findings, then:\n  provespec review record {} --status clean --level <level>",
+            spec.id, review_path.display(), spec.id
+        )
+    })?;
+
+    if record.status == ReviewStatus::Open {
+        return Err(anyhow::anyhow!(
+            "last review for {} recorded open findings: {:?}\nResolve them, then re-record:\n  provespec review record {} --status clean --level <level>",
+            spec.id, record.findings, spec.id
+        ));
+    }
+
+    let current_hash = lockfile::combined_hash(repo_root, covered_files)
+        .with_context(|| "hashing covered files for review freshness check")?;
+    if !record.is_fresh(&current_hash) {
+        return Err(anyhow::anyhow!(
+            "review for {} is stale — code changed since the last clean review.\nRe-review, then re-record:\n  provespec review record {} --status clean --level <level>",
+            spec.id, spec.id
+        ));
+    }
+
     Ok(())
 }
 
@@ -327,21 +412,67 @@ fn cmd_judge_submit(
     criterion_index: usize,
     verdict: &str,
     justification: String,
+    judge_id: Option<String>,
 ) -> Result<()> {
     let spec_path = resolve_spec_path(repo_root, spec_arg);
     let spec = Spec::load(&spec_path)?;
     let spec_dir = spec_dir_for(repo_root, &spec_path);
+    let config = Config::load(&Config::default_path(repo_root))?;
 
     let verdict = Verdict::parse(verdict)
         .ok_or_else(|| anyhow::anyhow!("invalid verdict '{verdict}', expected pass | fail | uncertain"))?;
 
     let store_path = judge::default_verdict_store_path(&spec_dir);
     let mut store = VerdictStore::load(&store_path)?;
+    let judge_id = judge_id.unwrap_or_else(|| judge::next_judge_id(&store, requirement_id, criterion_index));
     let now = chrono::Utc::now().to_rfc3339();
-    store.submit(&spec, requirement_id, criterion_index, verdict, justification, now)?;
+    store.submit(&spec, requirement_id, criterion_index, judge_id.clone(), verdict, justification, now)?;
     store.save(&store_path)?;
-    println!("Recorded {:?} verdict for {requirement_id} [{criterion_index}] at {}", verdict, store_path.display());
+
+    match store.consensus(requirement_id, criterion_index, &config.judge_consensus) {
+        Some(Consensus::Resolved { verdict, agree, of }) => {
+            println!("Recorded {verdict:?} as {judge_id}. Resolved: {verdict:?} ({agree}/{of} agreed).");
+        }
+        Some(Consensus::NotEnough { received, of }) => {
+            println!("Recorded {verdict:?} as {judge_id}. {received}/{of} submitted — not resolved yet, submit more with a different --judge-id.");
+        }
+        None => unreachable!("just submitted one, so at least one exists"),
+    }
     println!("Re-run `provespec verify {spec_arg}` to fold it into the score.");
+    Ok(())
+}
+
+fn cmd_review_record(repo_root: &Path, spec_arg: &str, status: &str, level: String, findings: Vec<String>) -> Result<()> {
+    let spec_path = resolve_spec_path(repo_root, spec_arg);
+    let spec = Spec::load(&spec_path)?;
+    let spec_dir = spec_dir_for(repo_root, &spec_path);
+    let config = Config::load(&Config::default_path(repo_root))?;
+
+    let status = match status.to_ascii_lowercase().as_str() {
+        "clean" => ReviewStatus::Clean,
+        "open" => ReviewStatus::Open,
+        other => return Err(anyhow::anyhow!("invalid status '{other}', expected clean | open")),
+    };
+    if status == ReviewStatus::Clean && !findings.is_empty() {
+        return Err(anyhow::anyhow!("--status clean can't be combined with --finding — clean means nothing open, not findings dismissed"));
+    }
+    if status == ReviewStatus::Open && findings.is_empty() {
+        return Err(anyhow::anyhow!("--status open requires at least one --finding"));
+    }
+
+    let covered_files = resolve_covered_files(repo_root, &spec, &config)?;
+    let source_hash = lockfile::combined_hash(repo_root, &covered_files)?;
+
+    let record = ReviewRecord {
+        status,
+        level,
+        reviewed_at: chrono::Utc::now().to_rfc3339(),
+        findings,
+        source_hash,
+    };
+    let path = review::default_review_path(&spec_dir);
+    record.save(&path)?;
+    println!("Wrote {} (status: {status:?}, {} files covered)", path.display(), covered_files.len());
     Ok(())
 }
 

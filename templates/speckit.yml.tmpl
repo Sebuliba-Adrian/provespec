@@ -1,4 +1,4 @@
-# ProveSpec repo configuration. See docs/README.md for details.
+# ProveSpec repo configuration. See README.md for details.
 
 # Shell command that runs this repo's test suite. Used by `provespec verify`
 # as a coarse pass/fail signal. Leave unset to skip test execution.
@@ -6,3 +6,19 @@
 
 # Directory the traceability scan walks, relative to this file.
 scan_root: "."
+
+# Path to the JUnit XML report `test_command` produces (pytest --junitxml,
+# jest-junit, Maven Surefire/Gradle reports, etc.). Configure this for real
+# per-requirement test results instead of one whole-suite pass/fail.
+# junit_report_path: "junit.xml"
+
+# How many independent `provespec judge submit` calls a `verification: judge`
+# criterion needs, and how many must agree for it to resolve as a pass.
+# Defaults to 2-of-3 if omitted entirely.
+# judge_consensus:
+#   required: 2
+#   of: 3
+
+# When true (the default), `provespec lock update` refuses to run unless a
+# clean, up-to-date `provespec review record` exists for the spec.
+# require_review_before_lock: true
