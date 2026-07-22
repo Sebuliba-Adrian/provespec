@@ -1,63 +1,50 @@
 # ProveSpec
 
 A spec-driven development workflow where reliability is enforced
-mechanically — schema validation, requirement traceability, per-criterion
+mechanically: schema validation, requirement traceability, per-criterion
 verification, N-of-M judge consensus, a mandatory code-review gate, drift
-detection, and TDD — instead of just requested of an AI agent through a
+detection, and TDD, instead of just requested of an AI agent through a
 prompt.
 
 `provespec` is a deterministic Rust CLI. It does not call an LLM itself: an
 agent (Claude Code, or any other coding agent) writes specs and code, and
-calls `provespec` at each step to validate and verify the result. See
-`skills/provespec-workflow/SKILL.md` for the Claude Code integration.
+calls `provespec` at each step to validate and verify the result.
 
-**Why "ProveSpec" and not "ProveSpec"**: this project was originally named
-ProveSpec. [`github/spec-kit`](https://github.com/github/spec-kit), GitHub's
-own, much larger spec-driven-development toolkit (123k+ stars), already
-existed under a near-identical name the whole time; it's cited as prior art
-below and was never flagged as a naming collision until directly asked about
-it. Renamed to avoid exactly the confusion that would cause. The new name
-fits better anyway: nothing here counts until it's actually *proven*, a
-real test, real N-of-M judge agreement, a real review, not just claimed.
+## Get started
 
-## Quickstart
-
-Needs the Rust toolchain. If `cargo --version` doesn't work yet, install it
-first via [rustup.rs](https://rustup.rs) (`curl --proto '=https' --tlsv1.2
--sSf https://sh.rustup.rs | sh`).
+One-time setup. Needs the Rust toolchain; if `cargo --version` doesn't work
+yet, install it first via [rustup.rs](https://rustup.rs) (`curl --proto
+'=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`):
 
 ```sh
+git clone https://github.com/Sebuliba-Adrian/provespec.git && cd provespec
 cargo build --release
-alias provespec=./target/release/provespec   # or add target/release to PATH
-
-provespec init                    # scaffold specs/ and .provespec.yml
-provespec spec new widget-export  # create specs/widget-export/spec.md
-$EDITOR specs/widget-export/spec.md   # fill in real requirements
-provespec spec validate widget-export
-
-# ... an agent writes the test(s) first, then implements against the spec,
-# tagging code with @spec:REQ-NNN ...
-
-provespec verify widget-export    # writes specs/widget-export/verify-report.json
-
-# only for verification: judge criteria — needs multiple independent
-# submissions (2-of-3 by default) before it resolves:
-provespec judge submit widget-export REQ-002 0 pass --justification "..." --judge-id reviewer-a
-provespec judge submit widget-export REQ-002 0 pass --justification "..." --judge-id reviewer-b
-
-# /code-review on the diff, then record the outcome:
-provespec review record widget-export --status clean --level high
-
-provespec lock update widget-export   # refuses without a clean, fresh review record
-provespec eval run                    # regression-test the tool itself against eval/
+cp target/release/provespec ~/.local/bin/          # put it on PATH, once
+cp -r skills/provespec-workflow ~/.claude/skills/   # Claude Code integration
 ```
 
-Lost track of where a spec is in that sequence? `provespec next widget-export`
-re-runs verification and tells you the single next command to run — no need
-to reconstruct state from `verify`'s full report by hand. `provespec next`
-with no argument gives a one-line status per spec across the whole repo.
-`provespec --help` on its own also prints this same sequence as a quick
-reference.
+That's the whole install. From here, work in any project by talking to
+Claude Code, not by memorizing commands:
+
+> "Use the spec workflow: new rate-limiter"
+>
+> "plan rate-limiter"
+>
+> "implement rate-limiter"
+>
+> "verify rate-limiter"
+
+Claude scaffolds the project with `provespec init` the first time, writes
+the spec with you, writes tests before code, spawns independent judges for
+the rare subjective criterion, runs code review, and only calls it done once
+`provespec next` genuinely has nothing left to do. You never type a
+`provespec` command yourself.
+
+Want to see exactly what that's doing under the hood, or drive it by hand
+instead? `docs/tutorial.md` walks through the same example command by
+command, and `docs/command-reference.md` lists every subcommand. `provespec
+next <slug>` also always tells you the single next command to run, so you're
+never stuck reconstructing state by hand.
 
 ## How it fits together
 
@@ -176,8 +163,23 @@ markable as `test` must be proven by a real, mechanically-run test, and
 borrowed; the refusal to let judgment be the final word on anything
 testable is not.
 
+## Why "ProveSpec" and not "ProveSpec"
+
+This project was originally named ProveSpec.
+[`github/spec-kit`](https://github.com/github/spec-kit), GitHub's own, much
+larger spec-driven-development toolkit (123k+ stars), already existed under
+a near-identical name the whole time; it's cited as prior art above and was
+never flagged as a naming collision until directly asked about it. Renamed
+to avoid exactly the confusion that would cause. The new name fits better
+anyway: nothing here counts until it's actually *proven*, a real test, real
+N-of-M judge agreement, a real review, not just claimed.
+
 ## Honest limitations
 
+- This repo is currently private and there's no published crate or prebuilt
+  binary release yet, so the `git clone` above only works for someone
+  already granted access. Building from source still requires the Rust
+  toolchain; there's no zero-toolchain install path today.
 - Judge consensus only helps if the submissions are genuinely independent.
   `provespec` can't tell three verdicts from three separate subagents apart
   from three verdicts one agent submitted under three made-up `--judge-id`s
