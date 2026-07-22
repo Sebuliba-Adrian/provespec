@@ -5,12 +5,19 @@ description: Spec-driven, TDD-enforced development workflow backed by the proves
 
 # Spec Workflow
 
-This skill wraps the `provespec` CLI (built in `crates/provespec-cli`, installed as
-`provespec` on PATH once released — until then, invoke it via
-`cargo run -p provespec-cli --`). The CLI is a deterministic verification spine;
-you (the agent) do all the actual spec-writing and code generation. Never
-skip straight to `implement` — a spec that hasn't been planned, and code that
-hasn't been verified, defeats the entire point of this workflow.
+This skill wraps the `provespec` CLI (source in `crates/provespec-cli` — see this
+repo's README.md for build/install instructions; run `provespec --version` to
+confirm it resolves on PATH before using this skill). The CLI is a
+deterministic verification spine; you (the agent) do all the actual
+spec-writing and code generation. Never skip straight to `implement` — a
+spec that hasn't been planned, and code that hasn't been verified, defeats
+the entire point of this workflow.
+
+Unsure which phase a spec is actually in, or resuming a session cold? Run
+`provespec next <slug>` (or `provespec next` with no argument to see every spec
+under `specs/` at once) — it re-runs verification and tells you the single
+highest-priority next command instead of you having to reconstruct state
+from memory.
 
 ## Sub-flows
 

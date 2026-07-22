@@ -11,7 +11,24 @@ use provespec_core::traceability;
 use provespec_core::{eval, scaffold, verify};
 
 #[derive(Parser)]
-#[command(name = "provespec", version, about = "Spec-driven AI workflow verification CLI")]
+#[command(
+    name = "provespec",
+    version,
+    about = "Spec-driven AI workflow verification CLI",
+    after_help = "\
+TYPICAL WORKFLOW (in order):
+  provespec init                     scaffold specs/ and .provespec.yml, once per repo
+  provespec spec new <slug>          create specs/<slug>/spec.md, then edit it
+  provespec spec validate <slug>     check it parses before writing any code
+  ...write tests, then the implementation, tagging code with @spec:REQ-NNN...
+  provespec verify <slug>            see what's proven and what isn't
+  provespec judge submit <slug> ...  only for `verification: judge` criteria
+  provespec review record <slug> ... after running /code-review
+  provespec lock update <slug>       records what shipped; refuses without a clean review
+
+Lost track of where you are? Run `provespec next` (all specs) or
+`provespec next <slug>` (one spec) — it tells you the next command to run."
+)]
 struct Cli {
     /// Repo root to operate in. Defaults to the current directory.
     #[arg(long, global = true, default_value = ".")]
@@ -38,9 +55,22 @@ enum Command {
         spec: String,
     },
 
-    /// Print the most recent verify-report.json for a spec.
+    /// Print the most recent verify-report.json for a spec (run `verify`
+    /// first if one doesn't exist yet).
     Report {
+        /// Spec slug (specs/<slug>/spec.md) or a direct path to a spec.md file.
         spec: String,
+    },
+
+    /// Tell me what to do next.
+    ///
+    /// With no spec given, shows one status line per spec under specs/;
+    /// with a spec, shows the single highest-priority next step (fix the
+    /// spec, write a test, submit a judge verdict, get a human decision,
+    /// record a review, or lock it in).
+    Next {
+        /// Spec slug to focus on. Omit to see every spec under specs/ at once.
+        spec: Option<String>,
     },
 
     /// Lockfile commands.
@@ -71,23 +101,37 @@ enum Command {
 #[derive(Subcommand)]
 enum SpecAction {
     /// Create specs/<slug>/spec.md from the template.
-    New { slug: String },
+    New {
+        /// Short, lowercase-hyphenated name for the spec, e.g. "widget-export".
+        /// Becomes the directory name under specs/ and the spec's `id`.
+        slug: String,
+    },
     /// Validate a spec against the schema and semantic checks.
-    Validate { path: String },
+    Validate {
+        /// Spec slug (specs/<slug>/spec.md) or a direct path to a spec.md file.
+        path: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum LockAction {
     /// Write/refresh spec.lock after an implement pass.
+    ///
+    /// Refuses to run without a clean, fresh code-review record when
+    /// require_review_before_lock is set (the default) — see `review record`.
     Update {
+        /// Spec slug (specs/<slug>/spec.md) or a direct path to a spec.md file.
         spec: String,
         /// Generated file paths (relative to repo root) to hash into the
         /// lockfile. If omitted, falls back to every file the traceability
         /// scan found referencing one of this spec's requirement IDs.
         #[arg(long = "file")]
         files: Vec<PathBuf>,
+        /// Free-form label for which prompt/template version generated the
+        /// code, so future audits know what produced it.
         #[arg(long, default_value = "v1")]
         template_version: String,
+        /// Free-form label for which model/agent did the implementation.
         #[arg(long)]
         model: Option<String>,
     },
@@ -95,16 +139,24 @@ enum LockAction {
 
 #[derive(Subcommand)]
 enum JudgeAction {
-    /// Record a verdict for an acceptance criterion marked `verification:
-    /// judge`. Rejected outright for `test`-mode criteria — that rejection
-    /// is what enforces TDD: the only way to make a `test`-mode criterion
-    /// pass is a real test, not an argued judgment.
+    /// Record a verdict for an acceptance criterion marked `verification: judge`.
+    ///
+    /// Rejected outright for `test`-mode criteria — that rejection is what
+    /// enforces TDD: the only way to make a `test`-mode criterion pass is a
+    /// real test, not an argued judgment.
     Submit {
+        /// Spec slug (specs/<slug>/spec.md) or a direct path to a spec.md file.
         spec: String,
+        /// The requirement this verdict is for, e.g. "REQ-002".
         requirement_id: String,
+        /// Which acceptance criterion under that requirement, 0-indexed in
+        /// the order it appears in the spec's acceptance_criteria list.
         criterion_index: usize,
         /// pass | fail | uncertain
         verdict: String,
+        /// Why you reached this verdict — required in practice even though
+        /// the flag itself defaults to empty; a verdict with no reasoning
+        /// isn't worth much to whoever reads this back later.
         #[arg(long, default_value = "")]
         justification: String,
         /// Distinguishes independent submissions — a fresh id accumulates
@@ -117,8 +169,10 @@ enum JudgeAction {
 
 #[derive(Subcommand)]
 enum EvalAction {
-    /// Run every golden case under eval/ and report pass/fail per case.
+    /// Run every golden case under eval/ and report pass/fail per case —
+    /// regression-tests the tool itself, not any one spec.
     Run {
+        /// Directory of golden cases, relative to repo root.
         #[arg(long, default_value = "eval")]
         eval_dir: PathBuf,
     },
@@ -126,18 +180,20 @@ enum EvalAction {
 
 #[derive(Subcommand)]
 enum ReviewAction {
-    /// Record the outcome of a code-review pass (e.g. via /code-review) for
-    /// a spec. `provespec lock update` refuses to run without a clean, fresh
-    /// record when `require_review_before_lock` is set (the default).
+    /// Record the outcome of a code-review pass (e.g. via /code-review) for a spec.
+    ///
+    /// `provespec lock update` refuses to run without a clean, fresh record
+    /// when `require_review_before_lock` is set (the default).
     Record {
+        /// Spec slug (specs/<slug>/spec.md) or a direct path to a spec.md file.
         spec: String,
-        /// clean | open
+        /// clean | open | escalate
         #[arg(long)]
         status: String,
         /// Free-form — e.g. the effort level the review ran at.
         #[arg(long)]
         level: String,
-        /// Repeatable. Required (and only allowed) when --status open.
+        /// Repeatable. Required (and only allowed) when --status is open or escalate.
         #[arg(long = "finding")]
         findings: Vec<String>,
     },
@@ -179,6 +235,7 @@ fn main() -> Result<()> {
         Command::Review { action } => match action {
             ReviewAction::Record { spec, status, level, findings } => cmd_review_record(&repo_root, &spec, &status, level, findings),
         },
+        Command::Next { spec } => cmd_next(&repo_root, spec.as_deref()),
     }
 }
 
@@ -228,15 +285,14 @@ fn resolve_covered_files(repo_root: &Path, spec: &Spec, config: &Config) -> std:
     Ok(traceability::covered_files(&matrix))
 }
 
-fn cmd_verify(repo_root: &Path, spec_arg: &str) -> Result<()> {
+/// Loads a spec and runs the full verification pipeline against it — the
+/// shared core of `verify`, `next`, and anything else that needs a fresh
+/// report. Returns the spec-load error as-is (via `?`) rather than exiting,
+/// so callers that need to keep going after a structural failure (like
+/// `next` scanning every spec) can decide that for themselves.
+fn run_verification(repo_root: &Path, spec_arg: &str) -> Result<(Spec, PathBuf, verify::VerifyReport)> {
     let spec_path = resolve_spec_path(repo_root, spec_arg);
-    let spec = match Spec::load(&spec_path) {
-        Ok(spec) => spec,
-        Err(e) => {
-            eprintln!("STRUCTURAL FAILURE {}\n{}", spec_path.display(), e);
-            std::process::exit(1);
-        }
-    };
+    let spec = Spec::load(&spec_path)?;
 
     let config = Config::load(&Config::default_path(repo_root))?;
     let spec_dir = spec_dir_for(repo_root, &spec_path);
@@ -256,6 +312,18 @@ fn cmd_verify(repo_root: &Path, spec_arg: &str) -> Result<()> {
     std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)
         .with_context(|| format!("writing {}", report_path.display()))?;
 
+    Ok((spec, report_path, report))
+}
+
+fn cmd_verify(repo_root: &Path, spec_arg: &str) -> Result<()> {
+    let spec_path = resolve_spec_path(repo_root, spec_arg);
+    if let Err(e) = Spec::load(&spec_path) {
+        eprintln!("STRUCTURAL FAILURE {}\n{}", spec_path.display(), e);
+        std::process::exit(1);
+    }
+
+    let (_spec, report_path, report) = run_verification(repo_root, spec_arg)?;
+
     print_report_summary(&report);
     println!("\nWrote {}", report_path.display());
     Ok(())
@@ -273,6 +341,178 @@ fn cmd_report(repo_root: &Path, spec_arg: &str) -> Result<()> {
     let report: verify::VerifyReport = serde_json::from_str(&raw)?;
     print_report_summary(&report);
     Ok(())
+}
+
+fn cmd_next(repo_root: &Path, spec_arg: Option<&str>) -> Result<()> {
+    match spec_arg {
+        Some(slug) => cmd_next_one(repo_root, slug),
+        None => cmd_next_all(repo_root),
+    }
+}
+
+fn cmd_next_all(repo_root: &Path) -> Result<()> {
+    let specs_dir = repo_root.join("specs");
+    if !specs_dir.exists() {
+        println!("No specs/ directory yet. Run `provespec init`, then `provespec spec new <name>`.");
+        return Ok(());
+    }
+
+    let mut slugs: Vec<String> = std::fs::read_dir(&specs_dir)
+        .with_context(|| format!("reading {}", specs_dir.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir() && e.path().join("spec.md").exists())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    slugs.sort();
+
+    if slugs.is_empty() {
+        println!("No specs yet under specs/. Run `provespec spec new <name>` to create one.");
+        return Ok(());
+    }
+
+    let width = slugs.iter().map(String::len).max().unwrap_or(10).max(10);
+    for slug in &slugs {
+        let status = match run_verification(repo_root, slug) {
+            Ok((_, _, report)) => one_line_status(&report),
+            Err(e) => format!("fix your spec — {e}"),
+        };
+        println!("{slug:width$}  {status}");
+    }
+    println!("\nRun `provespec next <slug>` for the exact command to run on one of these.");
+    Ok(())
+}
+
+fn cmd_next_one(repo_root: &Path, slug: &str) -> Result<()> {
+    let spec_path = resolve_spec_path(repo_root, slug);
+    if let Err(e) = Spec::load(&spec_path) {
+        println!("Next: fix your spec — it doesn't parse yet:\n\n{e}\n\nThen run: provespec spec validate {slug}");
+        return Ok(());
+    }
+
+    let (_spec, _report_path, report) = run_verification(repo_root, slug)?;
+    for line in next_steps(slug, &report) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// A single condensed status word/phrase per spec, for `next` with no
+/// argument — the same priority order as `next_steps`, just terse.
+fn one_line_status(report: &verify::VerifyReport) -> String {
+    if !report.needs_test.is_empty() {
+        format!("needs {} test(s) — provespec next <slug> for details", report.needs_test.len())
+    } else if !report.needs_human_decision.is_empty() {
+        format!("needs a human decision ({}) — see provespec next <slug>", report.needs_human_decision.len())
+    } else if !report.needs_judge.is_empty() {
+        format!("needs judge consensus ({})", report.needs_judge.len())
+    } else if report.test_result.as_ref().is_some_and(|t| !t.passed) {
+        "whole-suite test run is failing".to_string()
+    } else {
+        match report.review_state {
+            verify::ReviewState::Missing => "needs a code review".to_string(),
+            verify::ReviewState::Open => "review has open findings".to_string(),
+            verify::ReviewState::Stale => "review is stale, re-review".to_string(),
+            verify::ReviewState::Escalated => "review escalated — needs a human decision".to_string(),
+            verify::ReviewState::Fresh => match &report.drift {
+                Some(d) if !d.is_clean() => "drift detected — re-lock".to_string(),
+                Some(_) => format!("done ({:.0}%)", report.score * 100.0),
+                None => "ready to lock".to_string(),
+            },
+        }
+    }
+}
+
+/// The single highest-priority next action for one spec, as ready-to-run
+/// command lines — the same signals `verify` reports, boiled down to one
+/// step instead of a full dump, in the order they actually need doing.
+fn next_steps(slug: &str, report: &verify::VerifyReport) -> Vec<String> {
+    let mut lines = vec![format!("Spec: {slug}  (score {:.0}%)", report.score * 100.0)];
+
+    if !report.needs_test.is_empty() {
+        lines.push(format!("\nNext: write a test — {} criterion/criteria have none yet:", report.needs_test.len()));
+        for c in &report.needs_test {
+            lines.push(format!("  {} [{}]: given {} when {} then {}", c.requirement_id, c.criterion_index, c.given, c.when, c.then));
+        }
+        lines.push("Name it with the requirement id (e.g. test_REQ_001_...) so JUnit evidence picks it up.".to_string());
+        return lines;
+    }
+
+    if !report.needs_human_decision.is_empty() {
+        lines.push(format!(
+            "\nNext: STOP — {} criterion/criteria need a human decision (judges split or couldn't agree):",
+            report.needs_human_decision.len()
+        ));
+        for c in &report.needs_human_decision {
+            lines.push(format!("  {} [{}]: given {} when {} then {}", c.requirement_id, c.criterion_index, c.given, c.when, c.then));
+        }
+        lines.push("Don't resubmit under a new --judge-id to force it — ask the user.".to_string());
+        return lines;
+    }
+
+    if !report.needs_judge.is_empty() {
+        let e = &report.needs_judge[0];
+        lines.push(format!(
+            "\nNext: get an independent judge verdict on {} [{}] ({}/{} submitted):",
+            e.criterion.requirement_id, e.criterion.criterion_index, e.submissions_received, e.submissions_needed
+        ));
+        lines.push(format!(
+            "  provespec judge submit {slug} {} {} <pass|fail|uncertain> --justification \"...\" --judge-id <id>",
+            e.criterion.requirement_id, e.criterion.criterion_index
+        ));
+        if report.needs_judge.len() > 1 {
+            lines.push(format!(
+                "  ({} more also need this — run `provespec report {slug}` for the full list)",
+                report.needs_judge.len() - 1
+            ));
+        }
+        return lines;
+    }
+
+    if let Some(t) = &report.test_result {
+        if !t.passed {
+            lines.push(format!("\nNext: your test suite is failing (`{}`). Fix it before anything else.", t.command));
+            return lines;
+        }
+    }
+
+    match report.review_state {
+        verify::ReviewState::Missing => {
+            lines.push("\nNext: run /code-review on the diff, then:".to_string());
+            lines.push(format!("  provespec review record {slug} --status clean --level <level>"));
+            return lines;
+        }
+        verify::ReviewState::Open => {
+            lines.push("\nNext: resolve the open review findings, then:".to_string());
+            lines.push(format!("  provespec review record {slug} --status clean --level <level>"));
+            return lines;
+        }
+        verify::ReviewState::Stale => {
+            lines.push("\nNext: code changed since the last clean review — re-review, then:".to_string());
+            lines.push(format!("  provespec review record {slug} --status clean --level <level>"));
+            return lines;
+        }
+        verify::ReviewState::Escalated => {
+            lines.push("\nNext: STOP — the review was escalated, a human needs to decide. Once resolved:".to_string());
+            lines.push(format!("  provespec review record {slug} --status clean --level <level>"));
+            return lines;
+        }
+        verify::ReviewState::Fresh => {}
+    }
+
+    if let Some(d) = &report.drift {
+        if !d.is_clean() {
+            lines.push("\nNext: drift detected since the last lock — investigate, then:".to_string());
+            lines.push(format!("  provespec lock update {slug}"));
+            return lines;
+        }
+    } else {
+        lines.push("\nNext: everything's verified and reviewed — lock it in:".to_string());
+        lines.push(format!("  provespec lock update {slug}"));
+        return lines;
+    }
+
+    lines.push(format!("\nNothing to do — {slug} is fully verified, reviewed, and locked at {:.0}%.", report.score * 100.0));
+    lines
 }
 
 fn print_report_summary(report: &verify::VerifyReport) {
@@ -522,4 +762,138 @@ fn cmd_eval_run(repo_root: &Path, eval_dir: &Path) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod next_tests {
+    use super::*;
+    use provespec_core::lockfile::DriftReport;
+    use provespec_core::traceability::TraceabilityMatrix;
+    use provespec_core::verify::{CriterionRef, NeedsJudgeEntry, ReviewState, ScoreBreakdown, TestRunResult, VerifyReport};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn criterion_ref(req: &str) -> CriterionRef {
+        CriterionRef {
+            requirement_id: req.to_string(),
+            criterion_index: 0,
+            given: "given".to_string(),
+            when: "when".to_string(),
+            then: "then".to_string(),
+        }
+    }
+
+    /// Everything clean/empty — individual tests override just the fields
+    /// that matter for the branch they're checking, so each test reads as
+    /// "given this one signal, what does next recommend."
+    fn base_report() -> VerifyReport {
+        VerifyReport {
+            spec_id: "widget-export".to_string(),
+            structural_valid: true,
+            traceability: TraceabilityMatrix { covered: BTreeMap::new(), uncovered: BTreeSet::new() },
+            implementation_coverage_ratio: 1.0,
+            criteria: vec![],
+            verification_ratio: 1.0,
+            design_coverage_ratio: None,
+            needs_test: vec![],
+            needs_judge: vec![],
+            needs_human_decision: vec![],
+            test_result: None,
+            drift: None,
+            review_state: ReviewState::Fresh,
+            score: 1.0,
+            score_breakdown: ScoreBreakdown {
+                structural_weight: 1.0,
+                implementation_coverage_weight: 1.0,
+                verification_weight: 1.0,
+                design_coverage_weight: 0.0,
+                drift_weight: 0.0,
+                review_weight: 0.0,
+                structural_score: 1.0,
+                implementation_coverage_score: 1.0,
+                verification_score: 1.0,
+                design_coverage_score: None,
+                drift_score: None,
+                review_score: None,
+            },
+        }
+    }
+
+    #[test]
+    fn needs_test_takes_priority_over_everything() {
+        let mut report = base_report();
+        report.needs_test = vec![criterion_ref("REQ-001")];
+        report.needs_human_decision = vec![criterion_ref("REQ-002")]; // should be masked by needs_test
+        assert!(one_line_status(&report).contains("needs 1 test"));
+        assert!(next_steps("widget-export", &report).iter().any(|l| l.contains("write a test")));
+    }
+
+    #[test]
+    fn needs_human_decision_outranks_needs_judge() {
+        let mut report = base_report();
+        report.needs_human_decision = vec![criterion_ref("REQ-002")];
+        report.needs_judge = vec![NeedsJudgeEntry { criterion: criterion_ref("REQ-003"), submissions_received: 1, submissions_needed: 3 }];
+        assert!(one_line_status(&report).contains("human decision"));
+        assert!(next_steps("widget-export", &report).iter().any(|l| l.contains("STOP")));
+    }
+
+    #[test]
+    fn needs_judge_shows_the_exact_submit_command() {
+        let mut report = base_report();
+        report.needs_judge = vec![NeedsJudgeEntry { criterion: criterion_ref("REQ-003"), submissions_received: 1, submissions_needed: 3 }];
+        let steps = next_steps("widget-export", &report);
+        assert!(steps.iter().any(|l| l.contains("provespec judge submit widget-export REQ-003 0")));
+    }
+
+    #[test]
+    fn failing_whole_suite_test_run_is_reported() {
+        let mut report = base_report();
+        report.test_result = Some(TestRunResult {
+            command: "pytest".to_string(),
+            passed: false,
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+        assert!(one_line_status(&report).contains("failing"));
+    }
+
+    #[test]
+    fn missing_review_is_reported_before_locking() {
+        let mut report = base_report();
+        report.review_state = ReviewState::Missing;
+        assert_eq!(one_line_status(&report), "needs a code review");
+        assert!(next_steps("widget-export", &report).iter().any(|l| l.contains("/code-review")));
+    }
+
+    #[test]
+    fn escalated_review_is_distinct_from_open() {
+        let mut report = base_report();
+        report.review_state = ReviewState::Escalated;
+        assert!(one_line_status(&report).contains("human decision"));
+        assert!(next_steps("widget-export", &report).iter().any(|l| l.contains("STOP")));
+    }
+
+    #[test]
+    fn no_lockfile_yet_recommends_locking() {
+        let mut report = base_report();
+        report.drift = None;
+        assert_eq!(one_line_status(&report), "ready to lock");
+        assert!(next_steps("widget-export", &report).iter().any(|l| l.contains("provespec lock update widget-export")));
+    }
+
+    #[test]
+    fn dirty_drift_recommends_relocking_over_declaring_done() {
+        let mut report = base_report();
+        report.drift = Some(DriftReport { spec_changed: true, changed_files: vec![], missing_files: vec![] });
+        assert!(one_line_status(&report).contains("drift detected"));
+    }
+
+    #[test]
+    fn fully_clean_reports_done_with_score() {
+        let mut report = base_report();
+        report.drift = Some(DriftReport { spec_changed: false, changed_files: vec![], missing_files: vec![] });
+        report.score = 1.0;
+        assert_eq!(one_line_status(&report), "done (100%)");
+        assert!(next_steps("widget-export", &report).iter().any(|l| l.contains("Nothing to do")));
+    }
 }

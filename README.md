@@ -39,13 +39,20 @@ provespec lock update widget-export   # refuses without a clean, fresh review re
 provespec eval run                    # regression-test the tool itself against eval/
 ```
 
+Lost track of where a spec is in that sequence? `provespec next widget-export`
+re-runs verification and tells you the single next command to run — no need
+to reconstruct state from `verify`'s full report by hand. `provespec next`
+with no argument gives a one-line status per spec across the whole repo.
+`provespec --help` on its own also prints this same sequence as a quick
+reference.
+
 ## How it fits together
 
 | Piece | Role |
 |---|---|
 | `schema/spec-v1.schema.json` | JSON Schema for the compiled spec — the language-agnostic contract |
 | `crates/provespec-core` | Spec parsing/validation, traceability scan, JUnit parsing, judge consensus, review records, lockfile/drift, scoring, eval harness |
-| `crates/provespec-cli` | `provespec` binary: `init`, `spec new/validate`, `verify`, `report`, `lock update`, `judge submit`, `review record`, `eval run` |
+| `crates/provespec-cli` | `provespec` binary: `init`, `spec new/validate`, `verify`, `report`, `next`, `lock update`, `judge submit`, `review record`, `eval run` |
 | `templates/` | `spec.md.tmpl`, `plan.md.tmpl`, `judge-prompt.md.tmpl` used by the CLI and the skill |
 | `skills/spec-workflow/` | Claude Code skill driving new → plan → implement (test-first) → verify → review → report |
 | `eval/` | Golden-spec regression suite for the workflow itself — `valid-minimal`, `duplicate-requirement-id`, `unknown-design-ref` |
