@@ -5,16 +5,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 project doesn't have tagged releases yet, so entries are grouped by the
 `Cargo.toml` workspace version at the time.
 
-## 0.5.0: rename, `next`, and closing the documentation gaps
-
-### Changed
-- Renamed the project from ProveSpec to **ProveSpec**. `github/spec-kit`
-  (123k+ stars) already existed under a near-identical name; this was
-  flagged and fixed once directly raised, not caught proactively. Binary,
-  crates, config file (`.provespec.yml` → `.provespec.yml`), schema `$id`,
-  and the Claude Code skill directory all renamed to match. The
-  `@spec:REQ-NNN` traceability marker convention was deliberately **not**
-  renamed: "spec" there is generic, not the product name.
+## 0.5.0: `next`, and closing the documentation gaps
 
 ### Added
 - `provespec next [slug]`: reads the current verify state and prints the
@@ -94,5 +85,5 @@ project doesn't have tagged releases yet, so entries are grouped by the
 - `@spec:REQ-NNN` traceability marker convention and scanning.
 - `spec.lock` / `lock update`: drift detection between a spec and the
   files generated for it.
-- The `spec-workflow` Claude Code skill driving the
+- The `provespec-workflow` Claude Code skill driving the
   new → plan → implement → verify → report loop.
