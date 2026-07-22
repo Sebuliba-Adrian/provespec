@@ -30,10 +30,10 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::judge::{Consensus, Verdict, VerdictStore};
+use crate::judge::{Consensus, Resolution, VerdictStore};
 use crate::junit::{self, JUnitCase};
 use crate::lockfile::{self, DriftReport, Lockfile};
-use crate::review::ReviewRecord;
+use crate::review::{ReviewRecord, ReviewStatus};
 use crate::spec::{Spec, VerificationMode};
 use crate::traceability::{self, TraceabilityMatrix};
 
@@ -52,7 +52,7 @@ pub struct TestRunResult {
 #[serde(tag = "source")]
 pub enum VerifiedBy {
     Test { passed: bool },
-    Judge { verdict: Verdict, agree: usize, of: usize },
+    Judge { resolution: Resolution, pass_count: usize, fail_count: usize, of: usize },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,7 +76,7 @@ impl CriterionOutcome {
                     0.0
                 }
             }
-            Some(VerifiedBy::Judge { verdict, .. }) if *verdict == Verdict::Pass => 1.0,
+            Some(VerifiedBy::Judge { resolution, .. }) if *resolution == Resolution::Pass => 1.0,
             Some(VerifiedBy::Judge { .. }) => 0.0,
             None => 0.0,
         }
@@ -119,6 +119,9 @@ pub enum ReviewState {
     Stale,
     /// A record exists, is clean, and matches the current code exactly.
     Fresh,
+    /// A record exists with genuinely ambiguous findings — a human needs to
+    /// decide, not just "go fix it."
+    Escalated,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +151,7 @@ pub struct VerifyReport {
     pub design_coverage_ratio: Option<f64>,
     pub needs_test: Vec<CriterionRef>,
     pub needs_judge: Vec<NeedsJudgeEntry>,
+    pub needs_human_decision: Vec<CriterionRef>,
     pub test_result: Option<TestRunResult>,
     pub drift: Option<DriftReport>,
     pub review_state: ReviewState,
@@ -182,6 +186,7 @@ pub fn run(
     let mut criteria = Vec::new();
     let mut needs_test = Vec::new();
     let mut needs_judge = Vec::new();
+    let mut needs_human_decision = Vec::new();
 
     for req in &spec.requirements {
         let legacy_test_backed = has_legacy_test_evidence(&traceability, &req.id);
@@ -190,20 +195,38 @@ pub fn run(
                 .as_deref()
                 .and_then(|cases| junit::verdict_for_requirement(cases, &req.id));
 
+            let criterion_ref = || CriterionRef {
+                requirement_id: req.id.clone(),
+                criterion_index: idx,
+                given: ac.given.clone(),
+                when: ac.when.clone(),
+                then: ac.then.clone(),
+            };
+
             let verified_by = if let Some(passed) = junit_verdict {
                 Some(VerifiedBy::Test { passed })
             } else if ac.verification == VerificationMode::Judge {
                 match verdicts.consensus(&req.id, idx, &config.judge_consensus) {
-                    Some(Consensus::Resolved { verdict, agree, of }) => Some(VerifiedBy::Judge { verdict, agree, of }),
+                    Some(Consensus::Resolved {
+                        resolution: Resolution::Escalate,
+                        pass_count,
+                        fail_count,
+                        of,
+                    }) => {
+                        needs_human_decision.push(criterion_ref());
+                        Some(VerifiedBy::Judge {
+                            resolution: Resolution::Escalate,
+                            pass_count,
+                            fail_count,
+                            of,
+                        })
+                    }
+                    Some(Consensus::Resolved { resolution, pass_count, fail_count, of }) => {
+                        Some(VerifiedBy::Judge { resolution, pass_count, fail_count, of })
+                    }
                     Some(Consensus::NotEnough { received, of }) => {
                         needs_judge.push(NeedsJudgeEntry {
-                            criterion: CriterionRef {
-                                requirement_id: req.id.clone(),
-                                criterion_index: idx,
-                                given: ac.given.clone(),
-                                when: ac.when.clone(),
-                                then: ac.then.clone(),
-                            },
+                            criterion: criterion_ref(),
                             submissions_received: received,
                             submissions_needed: of,
                         });
@@ -211,13 +234,7 @@ pub fn run(
                     }
                     None => {
                         needs_judge.push(NeedsJudgeEntry {
-                            criterion: CriterionRef {
-                                requirement_id: req.id.clone(),
-                                criterion_index: idx,
-                                given: ac.given.clone(),
-                                when: ac.when.clone(),
-                                then: ac.then.clone(),
-                            },
+                            criterion: criterion_ref(),
                             submissions_received: 0,
                             submissions_needed: config.judge_consensus.of,
                         });
@@ -264,6 +281,7 @@ pub fn run(
     let current_source_hash = lockfile::combined_hash(repo_root, &covered_files)?;
     let review_state = match review {
         None => ReviewState::Missing,
+        Some(r) if r.status == ReviewStatus::Escalate => ReviewState::Escalated,
         Some(r) if r.is_fresh(&current_source_hash) => ReviewState::Fresh,
         Some(r) if r.source_hash == current_source_hash => ReviewState::Open,
         Some(_) => ReviewState::Stale,
@@ -287,6 +305,7 @@ pub fn run(
         design_coverage_ratio,
         needs_test,
         needs_judge,
+        needs_human_decision,
         test_result,
         drift,
         review_state,
@@ -358,7 +377,7 @@ fn score(
     let review_score = match review_state {
         ReviewState::Missing => None,
         ReviewState::Fresh => Some(1.0),
-        ReviewState::Open | ReviewState::Stale => Some(0.0),
+        ReviewState::Open | ReviewState::Stale | ReviewState::Escalated => Some(0.0),
     };
 
     let mut total_weight = STRUCTURAL + IMPLEMENTATION + VERIFICATION;

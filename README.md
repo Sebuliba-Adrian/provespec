@@ -90,9 +90,15 @@ does. Specs that don't use `system_design` simply aren't scored on it.
       named `test_REQ_001_...`). Real, per-requirement, framework-agnostic.
    2. **Judge consensus** (`provespec judge submit`) — only for criteria
       marked `verification: judge`. Resolves once `judge_consensus.of`
-      independent submissions exist (default 3), passing iff at least
-      `judge_consensus.required` (default 2) agreed — see
-      `crate::judge::Consensus`.
+      independent submissions exist (default 3), into one of three
+      outcomes, not two: `Pass` if at least `judge_consensus.required`
+      (default 2) agreed, `Fail` if at least that many agreed the other way
+      (a symmetric threshold), or `Escalate` if neither side reached
+      agreement — a genuine split vote or an Uncertain-heavy one. Escalate
+      scores 0 like Fail, but is reported separately
+      (`needs_human_decision`) because it means something different: the
+      judges couldn't agree, so a person should, not "go fix the code." See
+      `crate::judge::{Consensus, Resolution}`.
    3. **A legacy fallback** for repos without JUnit configured: a
       traceability marker in a test-looking path, combined with the
       whole-suite `test_command` result. Weaker signal, kept only so those
@@ -108,8 +114,11 @@ does. Specs that don't use `system_design` simply aren't scored on it.
    or deleted afterward.
 6. **Review** — `review.json` (written by `provespec review record`) records a
    code-review outcome plus a hash of the code it covered; `verify` reports
-   `Missing` / `Open` / `Stale` / `Fresh`, only scoring it once a record
-   exists at all.
+   `Missing` / `Open` / `Stale` / `Fresh` / `Escalated`, only scoring it once
+   a record exists at all. `Escalated` (`--status escalate`) is for findings
+   that are a genuine judgment call, not a clear fix — same idea as a split
+   judge vote, and gated the same way (`lock update` refuses either way, but
+   names the remedy as "a human decides" instead of "resolve the findings").
 
 Each available signal is weighted into a single score in
 `verify-report.json`; signals that aren't configured (no `system_design`, no
@@ -124,7 +133,28 @@ covered-file set exactly. Each failure mode prints the exact remedy:
 
 - No record at all → run `/code-review`, then `provespec review record ... --status clean`.
 - `status: open` → resolve the findings, then re-record as clean.
+- `status: escalate` → a human needs to decide; don't try to resolve it
+  yourself and re-record as clean, that's the same failure mode as gaming a
+  split judge vote.
 - Stale (code changed since) → re-review, then re-record.
+
+## Compared to other approaches
+
+Borrows one specific idea from [GSD Core](https://github.com/open-gsd/gsd-core)'s
+`gsd-verifier`: separating a confident rejection from a genuinely ambiguous
+one (its BLOCKER vs WARNING split), instead of collapsing everything that
+isn't a pass into one bucket — that's where `Resolution::Escalate` and
+`ReviewStatus::Escalate` come from, and the judge-prompt template's
+"assume not met until proven, check exists/substantive/wired" rubric is
+adapted from the same agent's adversarial stance. What's different: GSD
+Core's verifier uses LLM judgment (however adversarially postured) as its
+*primary* verification mechanism, reading code and deciding pass/fail
+itself. ProveSpec only reaches for judgment — with or without this escalation
+path — for criteria explicitly marked `verification: judge`; anything
+markable as `test` must be proven by a real, mechanically-run test, and
+`provespec judge submit` refuses outright otherwise. The escalation idea is
+borrowed; the refusal to let judgment be the final word on anything
+testable is not.
 
 ## Honest limitations
 
@@ -136,6 +166,11 @@ covered-file set exactly. Each failure mode prints the exact remedy:
 - `provespec review record --status clean` is the same category of honesty
   gate — nothing mechanically verifies a review actually happened before
   the record was written.
+- `Escalate` (judge or review) is only useful if the agent actually stops
+  and asks a human instead of quietly resubmitting under new judge-ids or
+  re-recording as `clean` to route around it — `skills/spec-workflow/SKILL.md`
+  says not to, but nothing mechanically prevents it, same as every other
+  honesty gate here.
 - JUnit test-name matching is substring-based, at requirement granularity —
   it can't tell two acceptance criteria on the same requirement apart if
   they're covered by different tests; both get whichever verdict the

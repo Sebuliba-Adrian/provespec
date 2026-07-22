@@ -55,15 +55,41 @@ pub struct JudgeVerdict {
     pub judged_at: String,
 }
 
+/// What a resolved consensus actually decided — see [`Consensus::Resolved`].
+/// This is deliberately three-way, not a binary pass/fail: a clean majority
+/// either way is a confident answer, but a genuine split (or a vote nobody
+/// could agree on) is a different situation and shouldn't be silently
+/// flattened into "fail." Mirrors the BLOCKER (known-broken, no ambiguity)
+/// vs WARNING (ambiguous, a human should decide) split used by other
+/// verification tooling for exactly this reason.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Resolution {
+    Pass,
+    Fail,
+    /// Neither Pass nor Fail reached `required` agreement — a split vote or
+    /// an Uncertain-heavy one. Not a pass, but not a confident rejection
+    /// either; surfaced separately so a human decides rather than the
+    /// criterion quietly scoring the same as a clean Fail.
+    Escalate,
+}
+
 /// The outcome of resolving every submission recorded for one criterion
 /// against a [`JudgeConsensusConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Consensus {
     /// Fewer than `of` submissions exist yet — still ungraded.
     NotEnough { received: usize, of: usize },
-    /// `of` (or more) submissions exist; `verdict` is `Pass` iff at least
-    /// `required` of them were `Pass`, otherwise `Fail`.
-    Resolved { verdict: Verdict, agree: usize, of: usize },
+    /// `of` (or more) submissions exist. `resolution` is `Pass` iff
+    /// `pass_count >= required`, `Fail` iff `fail_count >= required`
+    /// (a symmetric threshold — a confident rejection needs the same
+    /// agreement a confident pass does), otherwise `Escalate`.
+    Resolved {
+        resolution: Resolution,
+        pass_count: usize,
+        fail_count: usize,
+        of: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -120,9 +146,21 @@ impl VerdictStore {
                 of: cfg.of,
             });
         }
-        let agree = submissions.iter().filter(|v| v.verdict == Verdict::Pass).count();
-        let verdict = if agree >= cfg.required { Verdict::Pass } else { Verdict::Fail };
-        Some(Consensus::Resolved { verdict, agree, of: cfg.of })
+        let pass_count = submissions.iter().filter(|v| v.verdict == Verdict::Pass).count();
+        let fail_count = submissions.iter().filter(|v| v.verdict == Verdict::Fail).count();
+        let resolution = if pass_count >= cfg.required {
+            Resolution::Pass
+        } else if fail_count >= cfg.required {
+            Resolution::Fail
+        } else {
+            Resolution::Escalate
+        };
+        Some(Consensus::Resolved {
+            resolution,
+            pass_count,
+            fail_count,
+            of: cfg.of,
+        })
     }
 
     /// Records a verdict, after validating the (requirement, criterion)
@@ -293,12 +331,36 @@ requirements:
 
         assert_eq!(
             store.consensus("REQ-001", 1, &cfg_2_of_3()),
-            Some(Consensus::Resolved { verdict: Verdict::Pass, agree: 2, of: 3 })
+            Some(Consensus::Resolved {
+                resolution: Resolution::Pass,
+                pass_count: 2,
+                fail_count: 1,
+                of: 3
+            })
         );
     }
 
     #[test]
-    fn consensus_resolves_fail_below_required_agreement() {
+    fn consensus_resolves_fail_at_required_agreement() {
+        let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
+        let mut store = VerdictStore::default();
+        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Fail, "x".into(), "now".into()).unwrap();
+        store.submit(&spec, "REQ-001", 1, "judge-2".into(), Verdict::Fail, "x".into(), "now".into()).unwrap();
+        store.submit(&spec, "REQ-001", 1, "judge-3".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
+
+        assert_eq!(
+            store.consensus("REQ-001", 1, &cfg_2_of_3()),
+            Some(Consensus::Resolved {
+                resolution: Resolution::Fail,
+                pass_count: 1,
+                fail_count: 2,
+                of: 3
+            })
+        );
+    }
+
+    #[test]
+    fn consensus_escalates_on_split_vote() {
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
         let mut store = VerdictStore::default();
         store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
@@ -307,7 +369,31 @@ requirements:
 
         assert_eq!(
             store.consensus("REQ-001", 1, &cfg_2_of_3()),
-            Some(Consensus::Resolved { verdict: Verdict::Fail, agree: 1, of: 3 })
+            Some(Consensus::Resolved {
+                resolution: Resolution::Escalate,
+                pass_count: 1,
+                fail_count: 1,
+                of: 3
+            })
+        );
+    }
+
+    #[test]
+    fn consensus_escalates_when_all_uncertain() {
+        let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
+        let mut store = VerdictStore::default();
+        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Uncertain, "x".into(), "now".into()).unwrap();
+        store.submit(&spec, "REQ-001", 1, "judge-2".into(), Verdict::Uncertain, "x".into(), "now".into()).unwrap();
+        store.submit(&spec, "REQ-001", 1, "judge-3".into(), Verdict::Uncertain, "x".into(), "now".into()).unwrap();
+
+        assert_eq!(
+            store.consensus("REQ-001", 1, &cfg_2_of_3()),
+            Some(Consensus::Resolved {
+                resolution: Resolution::Escalate,
+                pass_count: 0,
+                fail_count: 0,
+                of: 3
+            })
         );
     }
 

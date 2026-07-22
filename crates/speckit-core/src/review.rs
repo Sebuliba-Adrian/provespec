@@ -19,6 +19,11 @@ use crate::error::{Result, ProveSpecError};
 pub enum ReviewStatus {
     Clean,
     Open,
+    /// Findings that aren't a clear "fix it" — genuinely ambiguous calls
+    /// (e.g. a tradeoff the reviewer can't resolve alone). Gates `lock
+    /// update` the same as `Open`, but names the remedy as a human decision
+    /// rather than "go resolve the findings."
+    Escalate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +105,11 @@ mod tests {
     #[test]
     fn open_status_is_never_fresh() {
         assert!(!record(ReviewStatus::Open, "abc").is_fresh("abc"));
+    }
+
+    #[test]
+    fn escalate_status_is_never_fresh() {
+        assert!(!record(ReviewStatus::Escalate, "abc").is_fresh("abc"));
     }
 
     #[test]

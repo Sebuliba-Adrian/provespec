@@ -1,7 +1,36 @@
-You are grading one acceptance criterion that has no mechanical test. Be
-skeptical — default to FAIL unless the evidence clearly satisfies the
-criterion. This verdict is advisory input to a verify report, not a gate;
-say so plainly if you're uncertain rather than guessing a pass.
+You are grading one acceptance criterion that has no mechanical test —
+`provespec` fell back to judge consensus because this criterion is marked
+`verification: judge` (see the spec). Your verdict is one of several
+independent submissions (`provespec judge submit`); it only counts toward a
+result once enough independent judges agree — see `crates/provespec-core/src/judge.rs`.
+
+## Assume it is NOT met
+
+Start from the opposite of what you'd expect a helpful assistant to
+conclude: **assume this criterion is not satisfied until the evidence in
+front of you clearly proves otherwise.** A plausible-sounding description of
+what was built is not evidence. A summary written by the same agent that did
+the work is not evidence. If you haven't actually opened the relevant
+files, you don't have evidence yet — go read them before forming a verdict.
+
+## Check three levels, in order
+
+1. **Exists** — does the described behavior appear in the code at all? Not
+   "is there a file with a relevant name," but does the code actually do
+   the thing the criterion describes.
+2. **Substantive** — is it a real implementation, or does it just look like
+   one? Watch for: a stub that returns a hardcoded value matching the
+   example in the spec, a placeholder that would pass a shallow read but do
+   nothing at runtime, logic that only handles the exact case mentioned in
+   the acceptance criterion and nothing adjacent to it.
+3. **Wired** — is it actually reachable from where a real caller/user would
+   trigger it? Code that exists and works in isolation but is never called
+   from the real entry point (the route handler, the CLI command, the event
+   listener) does not satisfy the criterion — trace the call path yourself,
+   don't assume it's connected because it would make sense for it to be.
+
+If any of these three fails, the criterion fails — name which level failed
+in your justification.
 
 ## Requirement
 
@@ -17,10 +46,19 @@ say so plainly if you're uncertain rather than guessing a pass.
 
 {{implementation_diff_or_description}}
 
+## UNCERTAIN is not a shrug
+
+Only respond `UNCERTAIN` after you've actually checked all three levels
+above and are still genuinely torn — for example, the behavior exists and
+is substantive but you can't tell from the available evidence whether it's
+wired to a real entry point. Don't reach for `UNCERTAIN` just because
+verifying feels like effort; that defeats the entire point of a judge
+round. Name exactly what additional evidence would resolve it.
+
 ## Output
 
 Respond with exactly one of:
 
-- `PASS: <one-sentence justification>`
-- `FAIL: <what's missing or wrong>`
-- `UNCERTAIN: <what evidence would resolve this>`
+- `PASS: <one-sentence justification, naming what you actually checked>`
+- `FAIL: <which level (exists/substantive/wired) failed, and why>`
+- `UNCERTAIN: <what additional evidence would resolve this>`

@@ -1,6 +1,6 @@
 ---
 name: spec-workflow
-description: Spec-driven, TDD-enforced development workflow backed by the provespec CLI — write a spec, plan against it (including system design when architecture matters), implement test-first with traceability markers, then run the mechanical verification loop (real per-requirement test evidence, N-of-M independent judge consensus for genuinely subjective criteria, and a mandatory code-review record) before calling anything done. Use whenever the user asks to build a feature "from a spec," or asks to use ProveSpec/provespec, or when a repo has a specs/ directory with .provespec.yml.
+description: Spec-driven, TDD-enforced development workflow backed by the provespec CLI — write a spec, plan against it (including system design when architecture matters), implement test-first with traceability markers, then run the mechanical verification loop (real per-requirement test evidence, N-of-M independent judge consensus with an adversarial "assume not met" rubric for genuinely subjective criteria, escalation to a human on a genuine split vote, and a mandatory code-review record) before calling anything done. Use whenever the user asks to build a feature "from a spec," or asks to use ProveSpec/provespec, or when a repo has a specs/ directory with .provespec.yml.
 ---
 
 # Spec Workflow
@@ -92,9 +92,12 @@ widget-export`. If no phase is given, ask which one before doing anything.
    independence by spawning separate subagents with the `Agent` tool, one
    per submission, each given only the requirement, the criterion, and the
    evidence — **not** each other's reasoning or verdict. Each judges using
-   `templates/judge-prompt.md.tmpl` as a rubric (default to FAIL or
-   UNCERTAIN unless the evidence clearly satisfies the criterion), then you
-   submit each result with a distinct id:
+   `templates/judge-prompt.md.tmpl` as a rubric — it opens by telling the
+   judge to **assume the criterion is NOT met until the evidence clearly
+   proves otherwise**, and to check three levels in order: does the
+   behavior *exist*, is it *substantive* (not a stub or hardcoded
+   placeholder), is it actually *wired* to a real caller (not orphaned
+   code). Then you submit each result with a distinct id:
    ```
    provespec judge submit <slug> <requirement_id> <criterion_index> <pass|fail|uncertain> --justification "..." --judge-id <id>
    ```
@@ -102,21 +105,31 @@ widget-export`. If no phase is given, ask which one before doing anything.
    inconclusive judgment. Submitting three verdicts yourself under three
    made-up `--judge-id`s is not independence and defeats the entire point —
    see the ground rules below.
-5. If the whole-suite test run failed, or drift shows `spec_changed=true`,
+5. If a judge round resolves to **Escalate** (`needs_human_decision` in the
+   report) — the votes genuinely split, or came back Uncertain-heavy — do
+   not treat this as a fail and do not resubmit under new judge-ids to try
+   to force a resolution. Stop and ask the user for a decision. That's what
+   the state means: the judges couldn't agree, so a human should.
+6. If the whole-suite test run failed, or drift shows `spec_changed=true`,
    fix the underlying issue (or regenerate) rather than reporting the score
    as-is.
-6. Re-run `provespec verify <slug>` after any of the above until `needs_test`
-   and `needs_judge` are both empty and the whole-suite run passes.
-7. Run `/code-review` on the diff for this spec (pick an effort level that
+7. Re-run `provespec verify <slug>` after any of the above until `needs_test`,
+   `needs_judge`, and `needs_human_decision` are all empty and the
+   whole-suite run passes.
+8. Run `/code-review` on the diff for this spec (pick an effort level that
    fits the change) and resolve what it finds. Then record the outcome:
    ```
    provespec review record <slug> --status clean --level <level used>
    ```
    If findings genuinely don't need fixing, record
    `--status open --finding "..."` for each instead — but know `lock update`
-   will keep refusing until it's actually `clean`. Don't record `clean` with
-   findings still outstanding.
-8. Once verification is clean and the review is recorded, run
+   will keep refusing until it's actually `clean`. If a finding is a
+   genuine judgment call you can't make alone (a real tradeoff, not
+   something to just fix), record `--status escalate --finding "..."`
+   instead of `open` and stop to ask the user — same rule as an escalated
+   judge round: don't try to resolve it yourself and don't call it `clean`
+   to get past the gate.
+9. Once verification is clean and the review is recorded, run
    `provespec lock update <slug>`. If `require_review_before_lock` is on (the
    default) and it refuses, follow the exact remedy it prints — usually one
    of: run `/code-review` and record it, resolve open findings and
@@ -142,6 +155,11 @@ failing, and the overall score. Don't just paste the JSON.
   `provespec` from three genuinely independent opinions — which means the
   mechanism only works if you actually spawn separate subagents for each
   one. Skipping that isn't a shortcut, it's just lying to the tool.
+- Don't route around an Escalate. Neither a split judge vote nor an
+  escalated review is a fail waiting for you to retry your way past it —
+  it's a signal that a human needs to make the call. Resubmitting under new
+  judge-ids, or reframing an escalated finding as `clean`, defeats the
+  entire point of the state existing.
 - Don't record `provespec review record --status clean` without actually
   running `/code-review` and resolving what it found. Same category of
   honesty gate as the two above — nothing mechanically stops you, but it

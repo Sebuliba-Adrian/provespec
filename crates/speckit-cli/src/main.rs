@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use provespec_core::config::Config;
-use provespec_core::judge::{self, Consensus, Verdict, VerdictStore};
+use provespec_core::judge::{self, Consensus, Resolution, Verdict, VerdictStore};
 use provespec_core::lockfile::{self, Lockfile};
 use provespec_core::review::{self, ReviewRecord, ReviewStatus};
 use provespec_core::spec::{resolve_spec_path, Spec};
@@ -318,6 +318,7 @@ fn print_report_summary(report: &verify::VerifyReport) {
         verify::ReviewState::Open => println!("Review: open findings recorded — resolve them and re-record as clean"),
         verify::ReviewState::Stale => println!("Review: stale — code changed since the last clean review, re-review and re-record"),
         verify::ReviewState::Fresh => println!("Review: clean and up to date"),
+        verify::ReviewState::Escalated => println!("Review: escalated — a human needs to decide, not just 'go fix findings'"),
     }
     println!("Score: {:.1}%", report.score * 100.0);
 
@@ -337,6 +338,15 @@ fn print_report_summary(report: &verify::VerifyReport) {
                 e.submissions_received, e.submissions_needed,
                 report.spec_id, c.requirement_id, c.criterion_index
             );
+        }
+    }
+    if !report.needs_human_decision.is_empty() {
+        println!(
+            "\nNeeds a human decision ({}) — judges split or couldn't agree, this is not a plain fail:",
+            report.needs_human_decision.len()
+        );
+        for c in &report.needs_human_decision {
+            println!("  {} [{}]: given {} when {} then {}", c.requirement_id, c.criterion_index, c.given, c.when, c.then);
         }
     }
 }
@@ -393,6 +403,13 @@ fn check_review_gate(repo_root: &Path, spec: &Spec, spec_dir: &Path, covered_fil
         ));
     }
 
+    if record.status == ReviewStatus::Escalate {
+        return Err(anyhow::anyhow!(
+            "review for {} was escalated: {:?}\nThis needs a human decision, not a fix — once one's made, re-record:\n  provespec review record {} --status clean --level <level>",
+            spec.id, record.findings, spec.id
+        ));
+    }
+
     let current_hash = lockfile::combined_hash(repo_root, covered_files)
         .with_context(|| "hashing covered files for review freshness check")?;
     if !record.is_fresh(&current_hash) {
@@ -430,8 +447,16 @@ fn cmd_judge_submit(
     store.save(&store_path)?;
 
     match store.consensus(requirement_id, criterion_index, &config.judge_consensus) {
-        Some(Consensus::Resolved { verdict, agree, of }) => {
-            println!("Recorded {verdict:?} as {judge_id}. Resolved: {verdict:?} ({agree}/{of} agreed).");
+        Some(Consensus::Resolved { resolution: Resolution::Pass, pass_count, of, .. }) => {
+            println!("Recorded {verdict:?} as {judge_id}. Resolved: Pass ({pass_count}/{of} agreed).");
+        }
+        Some(Consensus::Resolved { resolution: Resolution::Fail, fail_count, of, .. }) => {
+            println!("Recorded {verdict:?} as {judge_id}. Resolved: Fail ({fail_count}/{of} agreed).");
+        }
+        Some(Consensus::Resolved { resolution: Resolution::Escalate, pass_count, fail_count, of }) => {
+            println!(
+                "Recorded {verdict:?} as {judge_id}. Escalated: no side reached agreement ({pass_count} pass / {fail_count} fail of {of}) — this needs a human decision, not another submission trying to force it."
+            );
         }
         Some(Consensus::NotEnough { received, of }) => {
             println!("Recorded {verdict:?} as {judge_id}. {received}/{of} submitted — not resolved yet, submit more with a different --judge-id.");
@@ -451,13 +476,14 @@ fn cmd_review_record(repo_root: &Path, spec_arg: &str, status: &str, level: Stri
     let status = match status.to_ascii_lowercase().as_str() {
         "clean" => ReviewStatus::Clean,
         "open" => ReviewStatus::Open,
-        other => return Err(anyhow::anyhow!("invalid status '{other}', expected clean | open")),
+        "escalate" => ReviewStatus::Escalate,
+        other => return Err(anyhow::anyhow!("invalid status '{other}', expected clean | open | escalate")),
     };
     if status == ReviewStatus::Clean && !findings.is_empty() {
         return Err(anyhow::anyhow!("--status clean can't be combined with --finding — clean means nothing open, not findings dismissed"));
     }
-    if status == ReviewStatus::Open && findings.is_empty() {
-        return Err(anyhow::anyhow!("--status open requires at least one --finding"));
+    if status != ReviewStatus::Clean && findings.is_empty() {
+        return Err(anyhow::anyhow!("--status {status:?} requires at least one --finding"));
     }
 
     let covered_files = resolve_covered_files(repo_root, &spec, &config)?;

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use provespec_core::config::{Config, JudgeConsensusConfig};
-use provespec_core::judge::{Verdict, VerdictStore};
+use provespec_core::judge::{Resolution, Verdict, VerdictStore};
 use provespec_core::spec::Spec;
 use provespec_core::verify::{self, VerifiedBy};
 use tempfile::tempdir;
@@ -118,7 +118,7 @@ fn judge_verdicts_resolve_judge_mode_criteria_when_no_junit_match() {
         .iter()
         .find(|c| c.requirement_id == "REQ-003" && c.criterion_index == 0)
         .unwrap();
-    assert!(matches!(&c0.verified_by, Some(VerifiedBy::Judge { verdict: Verdict::Pass, .. })));
+    assert!(matches!(&c0.verified_by, Some(VerifiedBy::Judge { resolution: Resolution::Pass, .. })));
     assert_eq!(c0.score(), 1.0);
 
     let c1 = report
@@ -126,8 +126,11 @@ fn judge_verdicts_resolve_judge_mode_criteria_when_no_junit_match() {
         .iter()
         .find(|c| c.requirement_id == "REQ-003" && c.criterion_index == 1)
         .unwrap();
-    assert!(matches!(&c1.verified_by, Some(VerifiedBy::Judge { verdict: Verdict::Fail, .. }))); // Uncertain resolves as Fail
+    // single-shot config (required=1, of=1): one Uncertain vote alone can't
+    // reach a Pass or Fail majority, so it escalates rather than failing.
+    assert!(matches!(&c1.verified_by, Some(VerifiedBy::Judge { resolution: Resolution::Escalate, .. })));
     assert_eq!(c1.score(), 0.0);
+    assert!(report.needs_human_decision.iter().any(|c| c.requirement_id == "REQ-003" && c.criterion_index == 1));
 
     assert!(report.needs_judge.is_empty());
 }
@@ -165,7 +168,37 @@ fn judge_consensus_requires_multiple_agreeing_submissions() {
         .iter()
         .find(|c| c.requirement_id == "REQ-003" && c.criterion_index == 0)
         .unwrap();
-    assert!(matches!(&c0.verified_by, Some(VerifiedBy::Judge { verdict: Verdict::Pass, agree: 2, of: 3 })));
+    assert!(matches!(
+        &c0.verified_by,
+        Some(VerifiedBy::Judge { resolution: Resolution::Pass, pass_count: 2, of: 3, .. })
+    ));
+}
+
+#[test]
+fn judge_consensus_escalates_on_genuine_split_vote() {
+    let dir = tempdir().unwrap();
+    let spec = Spec::parse(SPEC, Path::new("spec.md")).unwrap();
+    let config = Config::default(); // default judge_consensus: 2-of-3
+    let mut verdicts = VerdictStore::default();
+
+    verdicts.submit(&spec, "REQ-003", 0, "judge-1".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
+    verdicts.submit(&spec, "REQ-003", 0, "judge-2".into(), Verdict::Fail, "x".into(), "now".into()).unwrap();
+    verdicts.submit(&spec, "REQ-003", 0, "judge-3".into(), Verdict::Uncertain, "x".into(), "now".into()).unwrap();
+
+    let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
+    let c0 = report
+        .criteria
+        .iter()
+        .find(|c| c.requirement_id == "REQ-003" && c.criterion_index == 0)
+        .unwrap();
+    assert!(matches!(&c0.verified_by, Some(VerifiedBy::Judge { resolution: Resolution::Escalate, .. })));
+    assert_eq!(c0.score(), 0.0);
+    // escalated, not a plain fail — reported separately so a human decides,
+    // and NOT in needs_judge (that's for "not enough submissions yet", which
+    // isn't the case here — REQ-003's other criterion, with zero submissions,
+    // legitimately still shows up there).
+    assert!(report.needs_human_decision.iter().any(|c| c.requirement_id == "REQ-003" && c.criterion_index == 0));
+    assert!(!report.needs_judge.iter().any(|e| e.criterion.requirement_id == "REQ-003" && e.criterion.criterion_index == 0));
 }
 
 #[test]
