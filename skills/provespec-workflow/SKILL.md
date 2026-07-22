@@ -1,5 +1,5 @@
 ---
-name: spec-workflow
+name: provespec-workflow
 description: Spec-driven, TDD-enforced development workflow backed by the provespec CLI — write a spec, plan against it (including system design when architecture matters), implement test-first with traceability markers, then run the mechanical verification loop (real per-requirement test evidence, N-of-M independent judge consensus with an adversarial "assume not met" rubric for genuinely subjective criteria, escalation to a human on a genuine split vote, and a mandatory code-review record) before calling anything done. Use whenever the user asks to build a feature "from a spec," or asks to use ProveSpec/provespec, or when a repo has a specs/ directory with .provespec.yml.
 ---
 

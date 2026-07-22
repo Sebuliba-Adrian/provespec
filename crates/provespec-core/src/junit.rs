@@ -8,7 +8,7 @@
 //! Matching a requirement to test cases is convention-based: a test's
 //! `name` or `classname` should contain its requirement id
 //! (e.g. `test_REQ_001_exports_csv`). There's no way to enforce that
-//! convention mechanically — it's documented in `skills/spec-workflow/SKILL.md`.
+//! convention mechanically — it's documented in `skills/provespec-workflow/SKILL.md`.
 
 use std::path::Path;
 

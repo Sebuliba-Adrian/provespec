@@ -9,9 +9,22 @@ prompt.
 `provespec` is a deterministic Rust CLI. It does not call an LLM itself: an
 agent (Claude Code, or any other coding agent) writes specs and code, and
 calls `provespec` at each step to validate and verify the result. See
-`skills/spec-workflow/SKILL.md` for the Claude Code integration.
+`skills/provespec-workflow/SKILL.md` for the Claude Code integration.
+
+**Why "ProveSpec" and not "ProveSpec"**: this project was originally named
+ProveSpec. [`github/spec-kit`](https://github.com/github/spec-kit), GitHub's
+own, much larger spec-driven-development toolkit (123k+ stars), already
+existed under a near-identical name the whole time; it's cited as prior art
+below and was never flagged as a naming collision until directly asked about
+it. Renamed to avoid exactly the confusion that would cause. The new name
+fits better anyway: nothing here counts until it's actually *proven*, a
+real test, real N-of-M judge agreement, a real review, not just claimed.
 
 ## Quickstart
+
+Needs the Rust toolchain. If `cargo --version` doesn't work yet, install it
+first via [rustup.rs](https://rustup.rs) (`curl --proto '=https' --tlsv1.2
+-sSf https://sh.rustup.rs | sh`).
 
 ```sh
 cargo build --release
@@ -54,7 +67,7 @@ reference.
 | `crates/provespec-core` | Spec parsing/validation, traceability scan, JUnit parsing, judge consensus, review records, lockfile/drift, scoring, eval harness |
 | `crates/provespec-cli` | `provespec` binary: `init`, `spec new/validate`, `verify`, `report`, `next`, `lock update`, `judge submit`, `review record`, `eval run` |
 | `templates/` | `spec.md.tmpl`, `plan.md.tmpl`, `judge-prompt.md.tmpl` used by the CLI and the skill |
-| `skills/spec-workflow/` | Claude Code skill driving new → plan → implement (test-first) → verify → review → report |
+| `skills/provespec-workflow/` | Claude Code skill driving new → plan → implement (test-first) → verify → review → report |
 | `eval/` | Golden-spec regression suite for the workflow itself — `valid-minimal`, `duplicate-requirement-id`, `unknown-design-ref` |
 
 ## Spec format
@@ -169,13 +182,13 @@ testable is not.
   `provespec` can't tell three verdicts from three separate subagents apart
   from three verdicts one agent submitted under three made-up `--judge-id`s
   — the mechanism only works if the caller (see
-  `skills/spec-workflow/SKILL.md`) actually does the former.
+  `skills/provespec-workflow/SKILL.md`) actually does the former.
 - `provespec review record --status clean` is the same category of honesty
   gate — nothing mechanically verifies a review actually happened before
   the record was written.
 - `Escalate` (judge or review) is only useful if the agent actually stops
   and asks a human instead of quietly resubmitting under new judge-ids or
-  re-recording as `clean` to route around it — `skills/spec-workflow/SKILL.md`
+  re-recording as `clean` to route around it — `skills/provespec-workflow/SKILL.md`
   says not to, but nothing mechanically prevents it, same as every other
   honesty gate here.
 - JUnit test-name matching is substring-based, at requirement granularity —
@@ -192,4 +205,4 @@ testable is not.
   can't verify a test was written *before* its implementation (only that a
   passing test exists now), doesn't touch git/commits, and doesn't run the
   fix-and-reverify loop itself — that's the calling agent's job, driven by
-  `skills/spec-workflow/SKILL.md`.
+  `skills/provespec-workflow/SKILL.md`.
