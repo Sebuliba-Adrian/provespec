@@ -93,6 +93,97 @@ Want to see what's happening under the hood, or run it by hand instead?
 always tells you the exact next command to run, so you're never stuck
 guessing.
 
+## Complete example: a verified Python feature
+
+Suppose an API needs a greeting function that rejects empty names. Start
+inside the Python repository:
+
+```sh
+provespec init
+provespec doctor --fix
+provespec spec new greeting
+```
+
+Replace the generated requirement in `specs/greeting/spec.md` with:
+
+```yaml
+requirements:
+  - id: REQ-001
+    description: Return a personalized greeting for a non-empty name.
+    priority: must
+    acceptance_criteria:
+      - given: The name "Ada".
+        when: A greeting is requested.
+        then: The result is exactly "Hello, Ada!".
+        verification: test
+    depends_on: []
+    design_refs: []
+```
+
+Validate the contract before implementing anything:
+
+```sh
+provespec spec validate greeting
+# OK  greeting (1 requirements)
+```
+
+Write the test first. Its name includes `REQ_001`, allowing the configured
+JUnit report to connect the result to the requirement:
+
+```python
+# tests/test_greeting.py
+from greeting import greet
+
+
+def test_REQ_001_returns_personalized_greeting():
+    assert greet("Ada") == "Hello, Ada!"
+```
+
+Then implement it with the matching traceability marker:
+
+```python
+# greeting.py
+# @spec:REQ-001
+def greet(name: str) -> str:
+    if not name.strip():
+        raise ValueError("name cannot be empty")
+    return f"Hello, {name}!"
+```
+
+Run ProveSpec. `next` executes the configured tests and tells you exactly
+which gate remains:
+
+```sh
+provespec next greeting
+
+# Next: run /code-review on the diff, then:
+#   provespec review record greeting --status clean --level <level>
+```
+
+After a real code review and any resulting fixes:
+
+```sh
+provespec review record greeting --status clean --level high
+provespec lock update greeting
+provespec check greeting
+```
+
+The final command is suitable for CI and exits `0` only when the current
+code remains fully verified, reviewed, locked, and drift-free:
+
+```text
+PASS  greeting: release-ready
+
+1/1 specs release-ready
+```
+
+Now modify `greeting.py` and rerun `provespec check greeting`: the changed
+file invalidates the review/lock evidence and the command exits non-zero.
+That is the central guarantee—later edits cannot silently inherit an old
+“verified” result. See the [full rate-limiter tutorial](docs/tutorial.md)
+for multiple requirements, JUnit configuration, subjective judge consensus,
+and human escalation.
+
 ## The workflow
 
 ```text
