@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo run --locked -p provespec-cli -- eval run
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke-test Unix binary
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: target/${{ matrix.target }}/release/provespec --version
+      - name: Smoke-test Windows binary
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: target/${{ matrix.target }}/release/provespec.exe --version
+      - name: Package Unix
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir package
+          cp target/${{ matrix.target }}/release/provespec package/
+          cp LICENSE README.md package/
+          tar -C package -czf provespec-${{ matrix.target }}.tar.gz provespec LICENSE README.md
+          tar -tzf provespec-${{ matrix.target }}.tar.gz | grep -Fx provespec
+      - name: Package Windows
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory package
+          Copy-Item target/${{ matrix.target }}/release/provespec.exe package/
+          Copy-Item LICENSE,README.md package/
+          Compress-Archive -Path package/* -DestinationPath provespec-${{ matrix.target }}.zip
+          if (-not (Test-Path package/provespec.exe)) { throw "provespec.exe missing" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: provespec-${{ matrix.target }}
+          path: provespec-${{ matrix.target }}.*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: sha256sum dist/* > dist/SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

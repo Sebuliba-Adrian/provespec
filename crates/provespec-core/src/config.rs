@@ -4,10 +4,33 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, ProveSpecError};
+use crate::error::{ProveSpecError, Result};
 
 fn default_scan_root() -> String {
     ".".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_consensus_thresholds() {
+        let config = Config {
+            judge_consensus: JudgeConsensusConfig { required: 3, of: 2 },
+            ..Config::default()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_paths_that_escape_repository() {
+        let config = Config {
+            junit_report_path: Some("../junit.xml".to_string()),
+            ..Config::default()
+        };
+        assert!(config.validate().is_err());
+    }
 }
 
 fn default_true() -> bool {
@@ -90,10 +113,42 @@ impl Config {
             path: path.to_path_buf(),
             source: e,
         })?;
-        serde_yaml::from_str(&raw).map_err(|e| ProveSpecError::FrontmatterParse {
-            path: path.to_path_buf(),
-            source: e,
-        })
+        let config: Config =
+            serde_yaml::from_str(&raw).map_err(|e| ProveSpecError::FrontmatterParse {
+                path: path.to_path_buf(),
+                source: e,
+            })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.judge_consensus.of == 0
+            || self.judge_consensus.required == 0
+            || self.judge_consensus.required > self.judge_consensus.of
+        {
+            return Err(ProveSpecError::Other(anyhow::anyhow!(
+                "invalid judge_consensus: require 1 <= required <= of"
+            )));
+        }
+        for (name, value) in [
+            ("scan_root", Some(self.scan_root.as_str())),
+            ("junit_report_path", self.junit_report_path.as_deref()),
+        ] {
+            if let Some(value) = value {
+                let path = Path::new(value);
+                if path.is_absolute()
+                    || path
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)
+                {
+                    return Err(ProveSpecError::Other(anyhow::anyhow!(
+                        "{name} must stay within the repository: {value}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn default_path(repo_root: &Path) -> std::path::PathBuf {

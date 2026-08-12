@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::error::{Result, ProveSpecError};
+use crate::error::{ProveSpecError, Result};
 
 pub const SPEC_TEMPLATE: &str = include_str!("../../../templates/spec.md.tmpl");
 pub const CONFIG_TEMPLATE: &str = include_str!("../../../templates/provespec.yml.tmpl");

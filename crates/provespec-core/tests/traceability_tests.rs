@@ -19,7 +19,10 @@ fn finds_markers_and_reports_uncovered() {
     )
     .unwrap();
 
-    let ids: BTreeSet<String> = ["REQ-001", "REQ-002"].iter().map(|s| s.to_string()).collect();
+    let ids: BTreeSet<String> = ["REQ-001", "REQ-002"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     let matrix = scan(dir.path(), &ids).unwrap();
 
     assert!(matrix.covered.contains_key("REQ-001"));
@@ -34,7 +37,10 @@ fn full_coverage_ratio_is_one() {
     fs::write(dir.path().join("a.py"), "# @spec:REQ-001\n").unwrap();
     fs::write(dir.path().join("b.py"), "# @spec:REQ-002\n").unwrap();
 
-    let ids: BTreeSet<String> = ["REQ-001", "REQ-002"].iter().map(|s| s.to_string()).collect();
+    let ids: BTreeSet<String> = ["REQ-001", "REQ-002"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     let matrix = scan(dir.path(), &ids).unwrap();
 
     assert!(matrix.uncovered.is_empty());

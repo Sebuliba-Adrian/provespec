@@ -3,16 +3,27 @@ name = "provespec-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Deterministic spec-driven development verification CLI"
+readme = "../../README.md"
 
 [[bin]]
 name = "provespec"
 path = "src/main.rs"
 
 [dependencies]
-provespec-core = { path = "../provespec-core" }
+provespec-core = { version = "0.6.0", path = "../provespec-core" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

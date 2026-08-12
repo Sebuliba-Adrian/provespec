@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::JudgeConsensusConfig;
-use crate::error::{Result, ProveSpecError};
+use crate::error::{ProveSpecError, Result};
 use crate::spec::{Spec, VerificationMode};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,7 +135,12 @@ impl VerdictStore {
 
     /// Resolves every submission recorded for (req_id, criterion_index)
     /// against `cfg`. `None` if there are zero submissions at all.
-    pub fn consensus(&self, req_id: &str, criterion_index: usize, cfg: &JudgeConsensusConfig) -> Option<Consensus> {
+    pub fn consensus(
+        &self,
+        req_id: &str,
+        criterion_index: usize,
+        cfg: &JudgeConsensusConfig,
+    ) -> Option<Consensus> {
         let submissions = self.submissions(req_id, criterion_index);
         if submissions.is_empty() {
             return None;
@@ -146,8 +151,12 @@ impl VerdictStore {
                 of: cfg.of,
             });
         }
-        let pass_count = submissions.iter().filter(|v| v.verdict == Verdict::Pass).count();
-        let fail_count = submissions.iter().filter(|v| v.verdict == Verdict::Fail).count();
+        // Consensus is frozen to the first configured panel. Additional
+        // submissions remain auditable but cannot retry an Escalate into a
+        // preferred outcome.
+        let panel = &submissions[..cfg.of];
+        let pass_count = panel.iter().filter(|v| v.verdict == Verdict::Pass).count();
+        let fail_count = panel.iter().filter(|v| v.verdict == Verdict::Fail).count();
         let resolution = if pass_count >= cfg.required {
             Resolution::Pass
         } else if fail_count >= cfg.required {
@@ -201,13 +210,24 @@ impl VerdictStore {
             });
         }
 
+        if judge_id.trim().is_empty() {
+            return Err(ProveSpecError::Other(anyhow::anyhow!(
+                "judge id cannot be empty"
+            )));
+        }
+
         let entry = JudgeVerdict {
             judge_id: judge_id.clone(),
             verdict,
             justification,
             judged_at: now,
         };
-        let list = self.0.entry(req_id.to_string()).or_default().entry(criterion_index).or_default();
+        let list = self
+            .0
+            .entry(req_id.to_string())
+            .or_default()
+            .entry(criterion_index)
+            .or_default();
         match list.iter_mut().find(|v| v.judge_id == judge_id) {
             Some(existing) => *existing = entry,
             None => list.push(entry),
@@ -221,7 +241,10 @@ pub fn default_verdict_store_path(spec_dir: &Path) -> PathBuf {
 }
 
 pub fn next_judge_id(store: &VerdictStore, req_id: &str, criterion_index: usize) -> String {
-    format!("judge-{}", store.submissions(req_id, criterion_index).len() + 1)
+    format!(
+        "judge-{}",
+        store.submissions(req_id, criterion_index).len() + 1
+    )
 }
 
 #[cfg(test)]
@@ -263,7 +286,15 @@ requirements:
 
         let mut store = VerdictStore::default();
         store
-            .submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "looks fine".into(), "2026-01-01T00:00:00Z".into())
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-1".into(),
+                Verdict::Pass,
+                "looks fine".into(),
+                "2026-01-01T00:00:00Z".into(),
+            )
             .unwrap();
         store.save(&path).unwrap();
 
@@ -279,9 +310,20 @@ requirements:
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
         let mut store = VerdictStore::default();
         let err = store
-            .submit(&spec, "REQ-001", 0, "judge-1".into(), Verdict::Pass, "nope".into(), "2026-01-01T00:00:00Z".into())
+            .submit(
+                &spec,
+                "REQ-001",
+                0,
+                "judge-1".into(),
+                Verdict::Pass,
+                "nope".into(),
+                "2026-01-01T00:00:00Z".into(),
+            )
             .unwrap_err();
-        assert!(matches!(err, ProveSpecError::JudgeNotAllowedForTestCriterion { .. }));
+        assert!(matches!(
+            err,
+            ProveSpecError::JudgeNotAllowedForTestCriterion { .. }
+        ));
     }
 
     #[test]
@@ -290,12 +332,28 @@ requirements:
         let mut store = VerdictStore::default();
 
         let err = store
-            .submit(&spec, "REQ-999", 0, "judge-1".into(), Verdict::Pass, "x".into(), "now".into())
+            .submit(
+                &spec,
+                "REQ-999",
+                0,
+                "judge-1".into(),
+                Verdict::Pass,
+                "x".into(),
+                "now".into(),
+            )
             .unwrap_err();
         assert!(matches!(err, ProveSpecError::UnknownRequirement { .. }));
 
         let err = store
-            .submit(&spec, "REQ-001", 99, "judge-1".into(), Verdict::Pass, "x".into(), "now".into())
+            .submit(
+                &spec,
+                "REQ-001",
+                99,
+                "judge-1".into(),
+                Verdict::Pass,
+                "x".into(),
+                "now".into(),
+            )
             .unwrap_err();
         assert!(matches!(err, ProveSpecError::UnknownCriterionIndex { .. }));
     }
@@ -313,7 +371,15 @@ requirements:
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
         let mut store = VerdictStore::default();
         store
-            .submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "x".into(), "now".into())
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-1".into(),
+                Verdict::Pass,
+                "x".into(),
+                "now".into(),
+            )
             .unwrap();
         assert_eq!(
             store.consensus("REQ-001", 1, &cfg_2_of_3()),
@@ -325,9 +391,39 @@ requirements:
     fn consensus_resolves_pass_at_required_agreement() {
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
         let mut store = VerdictStore::default();
-        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
-        store.submit(&spec, "REQ-001", 1, "judge-2".into(), Verdict::Fail, "x".into(), "now".into()).unwrap();
-        store.submit(&spec, "REQ-001", 1, "judge-3".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-1".into(),
+                Verdict::Pass,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-2".into(),
+                Verdict::Fail,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-3".into(),
+                Verdict::Pass,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
 
         assert_eq!(
             store.consensus("REQ-001", 1, &cfg_2_of_3()),
@@ -344,9 +440,39 @@ requirements:
     fn consensus_resolves_fail_at_required_agreement() {
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
         let mut store = VerdictStore::default();
-        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Fail, "x".into(), "now".into()).unwrap();
-        store.submit(&spec, "REQ-001", 1, "judge-2".into(), Verdict::Fail, "x".into(), "now".into()).unwrap();
-        store.submit(&spec, "REQ-001", 1, "judge-3".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-1".into(),
+                Verdict::Fail,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-2".into(),
+                Verdict::Fail,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-3".into(),
+                Verdict::Pass,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
 
         assert_eq!(
             store.consensus("REQ-001", 1, &cfg_2_of_3()),
@@ -363,9 +489,39 @@ requirements:
     fn consensus_escalates_on_split_vote() {
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
         let mut store = VerdictStore::default();
-        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
-        store.submit(&spec, "REQ-001", 1, "judge-2".into(), Verdict::Fail, "x".into(), "now".into()).unwrap();
-        store.submit(&spec, "REQ-001", 1, "judge-3".into(), Verdict::Uncertain, "x".into(), "now".into()).unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-1".into(),
+                Verdict::Pass,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-2".into(),
+                Verdict::Fail,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-3".into(),
+                Verdict::Uncertain,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
 
         assert_eq!(
             store.consensus("REQ-001", 1, &cfg_2_of_3()),
@@ -382,9 +538,39 @@ requirements:
     fn consensus_escalates_when_all_uncertain() {
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
         let mut store = VerdictStore::default();
-        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Uncertain, "x".into(), "now".into()).unwrap();
-        store.submit(&spec, "REQ-001", 1, "judge-2".into(), Verdict::Uncertain, "x".into(), "now".into()).unwrap();
-        store.submit(&spec, "REQ-001", 1, "judge-3".into(), Verdict::Uncertain, "x".into(), "now".into()).unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-1".into(),
+                Verdict::Uncertain,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-2".into(),
+                Verdict::Uncertain,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-3".into(),
+                Verdict::Uncertain,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
 
         assert_eq!(
             store.consensus("REQ-001", 1, &cfg_2_of_3()),
@@ -401,8 +587,28 @@ requirements:
     fn resubmitting_same_judge_id_overwrites_not_accumulates() {
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
         let mut store = VerdictStore::default();
-        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Fail, "first take".into(), "now".into()).unwrap();
-        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "corrected".into(), "later".into()).unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-1".into(),
+                Verdict::Fail,
+                "first take".into(),
+                "now".into(),
+            )
+            .unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-1".into(),
+                Verdict::Pass,
+                "corrected".into(),
+                "later".into(),
+            )
+            .unwrap();
 
         let subs = store.submissions("REQ-001", 1);
         assert_eq!(subs.len(), 1);
@@ -415,7 +621,17 @@ requirements:
         let spec = Spec::parse(SPEC_WITH_JUDGE_CRITERION, Path::new("spec.md")).unwrap();
         let mut store = VerdictStore::default();
         assert_eq!(next_judge_id(&store, "REQ-001", 1), "judge-1");
-        store.submit(&spec, "REQ-001", 1, "judge-1".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
+        store
+            .submit(
+                &spec,
+                "REQ-001",
+                1,
+                "judge-1".into(),
+                Verdict::Pass,
+                "x".into(),
+                "now".into(),
+            )
+            .unwrap();
         assert_eq!(next_judge_id(&store, "REQ-001", 1), "judge-2");
     }
 }

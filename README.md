@@ -1,29 +1,77 @@
 # ProveSpec
 
-A spec-driven development workflow that checks reliability mechanically,
-instead of just asking an AI agent nicely. It enforces schema validation,
-requirement traceability, per-criterion verification, N-of-M judge
-consensus, a mandatory code-review gate, drift detection, and TDD.
+[![CI](https://github.com/Sebuliba-Adrian/provespec/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Sebuliba-Adrian/provespec/actions/workflows/ci.yml)
+[![Release](https://github.com/Sebuliba-Adrian/provespec/actions/workflows/release.yml/badge.svg)](https://github.com/Sebuliba-Adrian/provespec/actions/workflows/release.yml)
+[![Coverage](https://codecov.io/gh/Sebuliba-Adrian/provespec/branch/main/graph/badge.svg)](https://codecov.io/gh/Sebuliba-Adrian/provespec)
+[![Latest release](https://img.shields.io/github/v/release/Sebuliba-Adrian/provespec?sort=semver)](https://github.com/Sebuliba-Adrian/provespec/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](https://www.rust-lang.org/)
+[![Clippy](https://img.shields.io/badge/clippy-deny%20warnings-success.svg)](.github/workflows/ci.yml)
+[![rustfmt](https://img.shields.io/badge/rustfmt-checked-success.svg)](.github/workflows/ci.yml)
 
-`provespec` is a deterministic Rust CLI. It never calls an LLM itself. An
-agent (Claude Code, or any other coding agent) writes the specs and the
-code, and calls `provespec` at each step to check the result.
+ProveSpec is a deterministic verification CLI for spec-driven development.
+It makes coding agents prove their work with structured requirements, test
+evidence, traceability, independent judgment for subjective criteria,
+fresh code review, and drift-resistant release locks.
+
+ProveSpec never calls an LLM. Claude Code, Codex, another agent, or a human
+writes the specification and implementation; ProveSpec evaluates the
+result mechanically and returns a CI-safe release decision.
+
+## Why ProveSpec
+
+- **Deterministic:** the same repository state produces the same result.
+- **Test-first:** test-mode criteria cannot be passed by an LLM opinion.
+- **Evidence-oriented:** requirements connect to implementation and every
+  acceptance criterion needs test or judge evidence.
+- **Release-safe:** unverified work cannot be locked, while stale review or
+  implementation drift blocks release readiness.
+- **Language-independent:** plain markers and JUnit XML work across common
+  programming ecosystems.
+- **Agent-friendly:** `provespec next` gives the exact next action.
+
+## Install
+
+macOS and Linux (prebuilt binary, no Rust toolchain required):
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Sebuliba-Adrian/provespec/main/install.sh | sh
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Sebuliba-Adrian/provespec/main/install.ps1 | iex
+```
+
+Or install from source:
+
+```sh
+cargo install --git https://github.com/Sebuliba-Adrian/provespec provespec-cli
+```
+
+Agent integrations are bundled into the binary:
+
+```sh
+provespec integrations install claude
+provespec integrations install codex
+```
+
+Confirm the installation with `provespec --version` and use
+`provespec doctor` inside a project to inspect its configuration.
 
 ## Get started
 
-One-time setup. You need the Rust toolchain; if `cargo --version` doesn't
-work yet, install it first via [rustup.rs](https://rustup.rs) (`curl
---proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`):
-
 ```sh
-git clone https://github.com/Sebuliba-Adrian/provespec.git && cd provespec
-cargo build --release
-cp target/release/provespec ~/.local/bin/          # put it on PATH, once
-cp -r skills/provespec-workflow ~/.claude/skills/   # Claude Code integration
+cd your-project
+provespec init              # detects common test runners
+provespec doctor            # explains configuration and evidence strength
+provespec next
 ```
 
-That's the whole install. From here, just talk to Claude Code in any
-project. No commands to memorize:
+`init` creates `.provespec.yml` and `specs/`, detects common test runners,
+and writes useful defaults when possible. From here, talk to an integrated
+agent without memorizing the underlying command sequence:
 
 > "Use the spec workflow: new rate-limiter"
 >
@@ -33,7 +81,7 @@ project. No commands to memorize:
 >
 > "verify rate-limiter"
 
-Claude handles the rest: it runs `provespec init` the first time, writes
+The agent handles the rest: it runs `provespec init` the first time, writes
 the spec with you, writes tests before code, and runs code review. For the
 rare subjective requirement, it gets independent judges to agree. It only
 calls the work done once `provespec next` says there's nothing left. You
@@ -45,15 +93,51 @@ Want to see what's happening under the hood, or run it by hand instead?
 always tells you the exact next command to run, so you're never stuck
 guessing.
 
+## The workflow
+
+```text
+specification → tests → implementation → verification → review → lock → CI check
+```
+
+```sh
+provespec spec new rate-limiter
+provespec spec validate rate-limiter
+# Write tests, then implementation carrying @spec:REQ-NNN markers.
+provespec next rate-limiter
+provespec review record rate-limiter --status clean --level high
+provespec lock update rate-limiter
+provespec check rate-limiter
+```
+
+`provespec check` is the strict automation interface. It exits successfully
+only when one spec—or every spec when no slug is supplied—is verified,
+cleanly reviewed, locked, and drift-free.
+
+## Quality and platform support
+
+Every pull request runs Rust formatting, Clippy with warnings denied, the
+full unit and end-to-end suite, golden workflow evals, crate packaging, and
+LLVM source coverage with a 70% minimum line-coverage gate. Releases repeat
+the full gate before building and smoke-testing these native binaries:
+
+| Platform | Architectures | Artifact |
+|---|---|---|
+| Ubuntu/Linux | x86_64, ARM64 | `.tar.gz` |
+| macOS | Intel, Apple Silicon | `.tar.gz` |
+| Windows | x86_64 | `.zip` |
+
+Each GitHub Release includes a `SHA256SUMS` manifest. The shell and
+PowerShell installers select the matching asset automatically.
+
 ## How it fits together
 
 | Piece | Role |
 |---|---|
 | `schema/spec-v1.schema.json` | JSON Schema for the compiled spec: the language-agnostic contract |
 | `crates/provespec-core` | Spec parsing/validation, traceability scan, JUnit parsing, judge consensus, review records, lockfile/drift, scoring, eval harness |
-| `crates/provespec-cli` | `provespec` binary: `init`, `spec new/validate`, `verify`, `report`, `next`, `lock update`, `judge submit`, `review record`, `eval run` |
+| `crates/provespec-cli` | CLI setup, diagnostics, verification, CI gates, integrations, completions, review, and release locking |
 | `templates/` | `spec.md.tmpl`, `plan.md.tmpl`, `judge-prompt.md.tmpl` used by the CLI and the skill |
-| `skills/provespec-workflow/` | Claude Code skill driving new → plan → implement (test-first) → verify → review → report |
+| `skills/provespec-workflow/` | Bundled agent workflow driving new → plan → implement → verify → review → lock |
 | `eval/` | Golden-spec regression suite for the workflow itself: `valid-minimal`, `duplicate-requirement-id`, `unknown-design-ref` |
 
 ## Spec format
@@ -168,9 +252,9 @@ on anything testable is not.
 
 ## Honest limitations
 
-- This repo is private for now, and there's no published crate or
-  prebuilt binary yet. The `git clone` above only works if you've been
-  granted access, and you still need the Rust toolchain to build it.
+- GitHub Releases are the primary binary distribution channel. Publishing
+  the optional crates.io packages is a separate, ordered operation because
+  `provespec-core` must be indexed before `provespec-cli` can be published.
 - Judge consensus only works if the submissions are genuinely independent.
   `provespec` can't tell three verdicts from three separate subagents apart
   from three verdicts one agent made up under three fake `--judge-id`s. It

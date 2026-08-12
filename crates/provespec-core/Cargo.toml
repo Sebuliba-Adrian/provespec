@@ -3,6 +3,10 @@ name = "provespec-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Core verification engine for ProveSpec"
 
 [dependencies]
 serde.workspace = true

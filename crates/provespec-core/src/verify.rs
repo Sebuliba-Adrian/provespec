@@ -51,8 +51,15 @@ pub struct TestRunResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "source")]
 pub enum VerifiedBy {
-    Test { passed: bool },
-    Judge { resolution: Resolution, pass_count: usize, fail_count: usize, of: usize },
+    Test {
+        passed: bool,
+    },
+    Judge {
+        resolution: Resolution,
+        pass_count: usize,
+        fail_count: usize,
+        of: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +166,73 @@ pub struct VerifyReport {
     pub score_breakdown: ScoreBreakdown,
 }
 
+impl VerifyReport {
+    /// True when all implementation and acceptance evidence is complete and
+    /// the current test run (when configured) passed. This deliberately does
+    /// not require a lockfile: it is the predicate checked immediately before
+    /// creating one.
+    pub fn verification_ready(&self) -> bool {
+        self.structural_valid
+            && self.traceability.uncovered.is_empty()
+            && self
+                .criteria
+                .iter()
+                .all(|criterion| criterion.score() == 1.0)
+            && self.needs_test.is_empty()
+            && self.needs_judge.is_empty()
+            && self.needs_human_decision.is_empty()
+            && self.test_result.as_ref().is_none_or(|test| test.passed)
+    }
+
+    /// True when a spec is fully verified, reviewed, locked, and has no
+    /// drift. This is the strict predicate used by CI-facing commands.
+    pub fn release_ready(&self) -> bool {
+        self.verification_ready()
+            && self.review_state == ReviewState::Fresh
+            && self.drift.as_ref().is_some_and(DriftReport::is_clean)
+    }
+
+    pub fn blocking_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if !self.traceability.uncovered.is_empty() {
+            reasons.push(format!(
+                "{} requirement(s) lack implementation markers",
+                self.traceability.uncovered.len()
+            ));
+        }
+        let failed = self
+            .criteria
+            .iter()
+            .filter(|criterion| criterion.verified_by.is_some() && criterion.score() == 0.0)
+            .count();
+        if failed > 0 {
+            reasons.push(format!("{failed} acceptance criterion/criteria failed"));
+        }
+        if !self.needs_test.is_empty() {
+            reasons.push(format!(
+                "{} acceptance criterion/criteria need tests",
+                self.needs_test.len()
+            ));
+        }
+        if !self.needs_judge.is_empty() {
+            reasons.push(format!(
+                "{} acceptance criterion/criteria need judge consensus",
+                self.needs_judge.len()
+            ));
+        }
+        if !self.needs_human_decision.is_empty() {
+            reasons.push(format!(
+                "{} acceptance criterion/criteria need a human decision",
+                self.needs_human_decision.len()
+            ));
+        }
+        if self.test_result.as_ref().is_some_and(|test| !test.passed) {
+            reasons.push("the configured test command failed".to_string());
+        }
+        reasons
+    }
+}
+
 pub fn run(
     spec: &Spec,
     repo_root: &Path,
@@ -172,16 +246,41 @@ pub fn run(
     let traceability = traceability::scan(&scan_root, &requirement_ids)?;
     let implementation_coverage_ratio = traceability.coverage_ratio(spec.requirements.len());
 
-    let test_result = config.test_command.as_ref().map(|cmd| run_test_command(cmd, repo_root));
-
-    let junit_cases: Option<Vec<JUnitCase>> = config
+    let junit_path = config
         .junit_report_path
         .as_ref()
-        .map(|p| repo_root.join(p))
-        .filter(|p| p.exists())
-        .map(|p| junit::parse(&p))
-        .transpose()
-        .unwrap_or(None); // a malformed report degrades to "no junit evidence" rather than failing verify
+        .map(|path| repo_root.join(path));
+    // A configured test command must produce evidence during this run. An
+    // old passing report must never survive and certify a new failing run.
+    if config.test_command.is_some() {
+        if let Some(path) = &junit_path {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    let test_result = config
+        .test_command
+        .as_ref()
+        .map(|cmd| run_test_command(cmd, repo_root));
+
+    let junit_cases: Option<Vec<JUnitCase>> = match junit_path {
+        Some(path) if path.exists() => Some(junit::parse(&path).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })?),
+        Some(path) if config.test_command.is_some() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "test command did not produce configured JUnit report {}",
+                    path.display()
+                ),
+            ));
+        }
+        _ => None,
+    };
 
     let mut criteria = Vec::new();
     let mut needs_test = Vec::new();
@@ -191,9 +290,15 @@ pub fn run(
     for req in &spec.requirements {
         let legacy_test_backed = has_legacy_test_evidence(&traceability, &req.id);
         for (idx, ac) in req.acceptance_criteria.iter().enumerate() {
-            let junit_verdict = junit_cases
-                .as_deref()
-                .and_then(|cases| junit::verdict_for_requirement(cases, &req.id));
+            let junit_verdict = test_result
+                .as_ref()
+                .is_none_or(|test| test.passed)
+                .then(|| {
+                    junit_cases
+                        .as_deref()
+                        .and_then(|cases| junit::verdict_for_requirement(cases, &req.id))
+                })
+                .flatten();
 
             let criterion_ref = || CriterionRef {
                 requirement_id: req.id.clone(),
@@ -221,9 +326,17 @@ pub fn run(
                             of,
                         })
                     }
-                    Some(Consensus::Resolved { resolution, pass_count, fail_count, of }) => {
-                        Some(VerifiedBy::Judge { resolution, pass_count, fail_count, of })
-                    }
+                    Some(Consensus::Resolved {
+                        resolution,
+                        pass_count,
+                        fail_count,
+                        of,
+                    }) => Some(VerifiedBy::Judge {
+                        resolution,
+                        pass_count,
+                        fail_count,
+                        of,
+                    }),
                     Some(Consensus::NotEnough { received, of }) => {
                         needs_judge.push(NeedsJudgeEntry {
                             criterion: criterion_ref(),
@@ -242,7 +355,9 @@ pub fn run(
                     }
                 }
             } else if legacy_test_backed {
-                test_result.as_ref().map(|t| VerifiedBy::Test { passed: t.passed })
+                test_result
+                    .as_ref()
+                    .map(|t| VerifiedBy::Test { passed: t.passed })
             } else {
                 None
             };
@@ -271,7 +386,11 @@ pub fn run(
     };
 
     let design_coverage_ratio = spec.system_design.as_ref().map(|_| {
-        let with_refs = spec.requirements.iter().filter(|r| !r.design_refs.is_empty()).count();
+        let with_refs = spec
+            .requirements
+            .iter()
+            .filter(|r| !r.design_refs.is_empty())
+            .count();
         with_refs as f64 / spec.requirements.len() as f64
     });
 
@@ -287,7 +406,13 @@ pub fn run(
         Some(_) => ReviewState::Stale,
     };
 
-    let breakdown = score(implementation_coverage_ratio, verification_ratio, design_coverage_ratio, &drift, review_state);
+    let breakdown = score(
+        implementation_coverage_ratio,
+        verification_ratio,
+        design_coverage_ratio,
+        &drift,
+        review_state,
+    );
     let total = breakdown.structural_score * breakdown.structural_weight
         + breakdown.implementation_coverage_score * breakdown.implementation_coverage_weight
         + breakdown.verification_score * breakdown.verification_weight
@@ -330,13 +455,20 @@ fn looks_like_test_path(path: &Path) -> bool {
         .file_stem()
         .map(|s| {
             let s = s.to_string_lossy().to_ascii_lowercase();
-            s.starts_with("test_") || s.ends_with("_test") || s.ends_with(".test") || s.contains(".test.")
+            s.starts_with("test_")
+                || s.ends_with("_test")
+                || s.ends_with(".test")
+                || s.contains(".test.")
         })
         .unwrap_or(false)
 }
 
 fn run_test_command(cmd: &str, repo_root: &Path) -> TestRunResult {
-    let output = Command::new("sh").arg("-c").arg(cmd).current_dir(repo_root).output();
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(repo_root)
+        .output();
     match output {
         Ok(output) => TestRunResult {
             command: cmd.to_string(),
@@ -397,9 +529,21 @@ fn score(
         structural_weight: norm(STRUCTURAL),
         implementation_coverage_weight: norm(IMPLEMENTATION),
         verification_weight: norm(VERIFICATION),
-        design_coverage_weight: if design_coverage_ratio.is_some() { norm(DESIGN) } else { 0.0 },
-        drift_weight: if drift_score.is_some() { norm(DRIFT) } else { 0.0 },
-        review_weight: if review_score.is_some() { norm(REVIEW) } else { 0.0 },
+        design_coverage_weight: if design_coverage_ratio.is_some() {
+            norm(DESIGN)
+        } else {
+            0.0
+        },
+        drift_weight: if drift_score.is_some() {
+            norm(DRIFT)
+        } else {
+            0.0
+        },
+        review_weight: if review_score.is_some() {
+            norm(REVIEW)
+        } else {
+            0.0
+        },
         structural_score: 1.0,
         implementation_coverage_score: implementation_coverage_ratio,
         verification_score: verification_ratio,

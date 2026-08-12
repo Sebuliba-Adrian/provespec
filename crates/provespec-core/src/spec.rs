@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use jsonschema::JSONSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, ProveSpecError};
+use crate::error::{ProveSpecError, Result};
 
 pub const SCHEMA_JSON: &str = include_str!("../../../schema/spec-v1.schema.json");
 
@@ -164,18 +164,39 @@ impl Spec {
             path: path.to_path_buf(),
             source: e,
         })?;
-        Spec::parse(&raw, path)
+        let spec = Spec::parse(&raw, path)?;
+        let is_standard_layout = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "specs");
+        if is_standard_layout {
+            let directory = path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str());
+            if directory != Some(spec.id.as_str()) {
+                return Err(ProveSpecError::Other(anyhow::anyhow!(
+                    "spec id '{}' must match its directory name '{}'",
+                    spec.id,
+                    directory.unwrap_or_default()
+                )));
+            }
+        }
+        Ok(spec)
     }
 
     pub fn parse(raw: &str, path: &Path) -> Result<Spec> {
-        let (frontmatter, body) = split_frontmatter(raw).ok_or_else(|| ProveSpecError::MissingFrontmatter {
-            path: path.to_path_buf(),
-        })?;
+        let (frontmatter, body) =
+            split_frontmatter(raw).ok_or_else(|| ProveSpecError::MissingFrontmatter {
+                path: path.to_path_buf(),
+            })?;
 
-        let mut spec: Spec = serde_yaml::from_str(frontmatter).map_err(|e| ProveSpecError::FrontmatterParse {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
+        let mut spec: Spec =
+            serde_yaml::from_str(frontmatter).map_err(|e| ProveSpecError::FrontmatterParse {
+                path: path.to_path_buf(),
+                source: e,
+            })?;
         spec.body = body.to_string();
 
         spec.validate_schema()?;
@@ -221,6 +242,35 @@ impl Spec {
                 });
             }
         }
+
+        fn ensure_unique<'a>(kind: &str, ids: impl Iterator<Item = &'a str>) -> Result<()> {
+            let mut seen = HashSet::new();
+            for id in ids {
+                if !seen.insert(id) {
+                    return Err(ProveSpecError::Other(anyhow::anyhow!(
+                        "duplicate {kind} id {id}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        ensure_unique(
+            "constraint",
+            self.constraints.iter().map(|item| item.id.as_str()),
+        )?;
+        ensure_unique("example", self.examples.iter().map(|item| item.id.as_str()))?;
+        if let Some(design) = &self.system_design {
+            ensure_unique(
+                "system_design",
+                design
+                    .components
+                    .iter()
+                    .map(|item| item.id.as_str())
+                    .chain(design.data_model.iter().map(|item| item.id.as_str()))
+                    .chain(design.interfaces.iter().map(|item| item.id.as_str()))
+                    .chain(design.decisions.iter().map(|item| item.id.as_str())),
+            )?;
+        }
         for req in &self.requirements {
             for dep in &req.depends_on {
                 if !seen.contains(dep.as_str()) {
@@ -233,7 +283,11 @@ impl Spec {
             }
         }
 
-        let design_ids = self.system_design.as_ref().map(SystemDesign::all_ids).unwrap_or_default();
+        let design_ids = self
+            .system_design
+            .as_ref()
+            .map(SystemDesign::all_ids)
+            .unwrap_or_default();
         for req in &self.requirements {
             for design_ref in &req.design_refs {
                 if !design_ids.contains(design_ref.as_str()) {
@@ -244,6 +298,40 @@ impl Spec {
                     });
                 }
             }
+        }
+
+        fn visit<'a>(
+            id: &'a str,
+            requirements: &HashMap<&'a str, &'a Requirement>,
+            visiting: &mut HashSet<&'a str>,
+            visited: &mut HashSet<&'a str>,
+        ) -> Result<()> {
+            if visited.contains(id) {
+                return Ok(());
+            }
+            if !visiting.insert(id) {
+                return Err(ProveSpecError::Other(anyhow::anyhow!(
+                    "requirement dependency cycle includes {id}"
+                )));
+            }
+            if let Some(requirement) = requirements.get(id) {
+                for dependency in &requirement.depends_on {
+                    visit(dependency, requirements, visiting, visited)?;
+                }
+            }
+            visiting.remove(id);
+            visited.insert(id);
+            Ok(())
+        }
+        let requirements = self
+            .requirements
+            .iter()
+            .map(|requirement| (requirement.id.as_str(), requirement))
+            .collect::<HashMap<_, _>>();
+        let mut visiting = HashSet::new();
+        let mut visited = HashSet::new();
+        for id in requirements.keys() {
+            visit(id, &requirements, &mut visiting, &mut visited)?;
         }
 
         Ok(())
@@ -264,7 +352,10 @@ impl Spec {
     }
 
     pub fn requirements_by_id(&self) -> HashMap<String, &Requirement> {
-        self.requirements.iter().map(|r| (r.id.clone(), r)).collect()
+        self.requirements
+            .iter()
+            .map(|r| (r.id.clone(), r))
+            .collect()
     }
 
     pub fn requirement(&self, req_id: &str) -> Option<&Requirement> {
@@ -272,7 +363,9 @@ impl Spec {
     }
 
     pub fn criterion(&self, req_id: &str, criterion_index: usize) -> Option<&AcceptanceCriterion> {
-        self.requirement(req_id)?.acceptance_criteria.get(criterion_index)
+        self.requirement(req_id)?
+            .acceptance_criteria
+            .get(criterion_index)
     }
 }
 
@@ -281,11 +374,16 @@ impl Spec {
 fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw); // tolerate BOM
     let rest = raw.strip_prefix("---")?;
-    let rest = rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n"))?;
+    let rest = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"))?;
     let end = rest.find("\n---")?;
     let frontmatter = &rest[..end];
     let after = &rest[end + 4..];
-    let body = after.strip_prefix('\n').or_else(|| after.strip_prefix("\r\n")).unwrap_or(after);
+    let body = after
+        .strip_prefix('\n')
+        .or_else(|| after.strip_prefix("\r\n"))
+        .unwrap_or(after);
     Some((frontmatter, body))
 }
 
@@ -390,7 +488,10 @@ Some prose that should not be parsed.
     #[test]
     fn verification_defaults_to_test() {
         let spec = Spec::parse(VALID, Path::new("spec.md")).unwrap();
-        assert_eq!(spec.criterion("REQ-001", 0).unwrap().verification, VerificationMode::Test);
+        assert_eq!(
+            spec.criterion("REQ-001", 0).unwrap().verification,
+            VerificationMode::Test
+        );
     }
 
     #[test]
@@ -401,7 +502,10 @@ Some prose that should not be parsed.
             1,
         );
         let spec = Spec::parse(&with_judge, Path::new("spec.md")).unwrap();
-        assert_eq!(spec.criterion("REQ-001", 0).unwrap().verification, VerificationMode::Judge);
+        assert_eq!(
+            spec.criterion("REQ-001", 0).unwrap().verification,
+            VerificationMode::Judge
+        );
     }
 
     const WITH_DESIGN: &str = r#"---
@@ -428,12 +532,18 @@ system_design:
     #[test]
     fn design_refs_resolve_against_system_design() {
         let spec = Spec::parse(WITH_DESIGN, Path::new("spec.md")).expect("should parse");
-        assert_eq!(spec.requirement("REQ-001").unwrap().design_refs, vec!["COMP-export-service"]);
+        assert_eq!(
+            spec.requirement("REQ-001").unwrap().design_refs,
+            vec!["COMP-export-service"]
+        );
     }
 
     #[test]
     fn rejects_unknown_design_ref() {
-        let bad = WITH_DESIGN.replace("COMP-export-service]\nsystem_design:", "COMP-nonexistent]\nsystem_design:");
+        let bad = WITH_DESIGN.replace(
+            "COMP-export-service]\nsystem_design:",
+            "COMP-nonexistent]\nsystem_design:",
+        );
         let err = Spec::parse(&bad, Path::new("spec.md")).unwrap_err();
         assert!(matches!(err, ProveSpecError::UnknownDesignRef { .. }));
     }

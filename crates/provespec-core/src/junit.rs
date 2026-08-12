@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use crate::error::{Result, ProveSpecError};
+use crate::error::{ProveSpecError, Result};
 
 #[derive(Debug, Clone)]
 pub struct JUnitCase {
@@ -29,7 +29,10 @@ pub fn parse(path: &Path) -> Result<Vec<JUnitCase>> {
         source: e,
     })?;
     let doc = roxmltree::Document::parse(&raw).map_err(|e| {
-        ProveSpecError::Other(anyhow::anyhow!("failed to parse JUnit XML at {}: {e}", path.display()))
+        ProveSpecError::Other(anyhow::anyhow!(
+            "failed to parse JUnit XML at {}: {e}",
+            path.display()
+        ))
     })?;
 
     let mut cases = Vec::new();
@@ -45,7 +48,11 @@ pub fn parse(path: &Path) -> Result<Vec<JUnitCase>> {
         } else {
             Some(!has_failure_or_error)
         };
-        cases.push(JUnitCase { name, classname, passed });
+        cases.push(JUnitCase {
+            name,
+            classname,
+            passed,
+        });
     }
     Ok(cases)
 }
@@ -63,7 +70,10 @@ pub fn verdict_for_requirement(cases: &[JUnitCase], req_id: &str) -> Option<bool
     let normalized_req = normalize(req_id);
     let matched: Vec<&JUnitCase> = cases
         .iter()
-        .filter(|c| normalize(&c.name).contains(&normalized_req) || normalize(&c.classname).contains(&normalized_req))
+        .filter(|c| {
+            normalize(&c.name).contains(&normalized_req)
+                || normalize(&c.classname).contains(&normalized_req)
+        })
         .filter(|c| c.passed.is_some())
         .collect();
     if matched.is_empty() {

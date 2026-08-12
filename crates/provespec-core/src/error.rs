@@ -32,7 +32,9 @@ pub enum ProveSpecError {
         dep_id: String,
     },
 
-    #[error("requirement {req_id} in spec {spec_id} references unknown design element {design_ref}")]
+    #[error(
+        "requirement {req_id} in spec {spec_id} references unknown design element {design_ref}"
+    )]
     UnknownDesignRef {
         spec_id: String,
         req_id: String,
