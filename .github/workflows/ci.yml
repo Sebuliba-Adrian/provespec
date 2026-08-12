@@ -72,5 +72,7 @@ jobs:
         uses: codecov/codecov-action@v5
         with:
           files: lcov.info
-          fail_ci_if_error: true
+          # The local coverage floor above remains mandatory. Uploading is
+          # optional until this repository is activated in Codecov.
+          fail_ci_if_error: false
           use_oidc: true
