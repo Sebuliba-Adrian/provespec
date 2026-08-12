@@ -87,13 +87,69 @@ fn junit_evidence_resolves_test_mode_criteria() {
 
     let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
 
-    let req1 = report.criteria.iter().find(|c| c.requirement_id == "REQ-001").unwrap();
-    assert!(matches!(req1.verified_by, Some(VerifiedBy::Test { passed: true })));
+    let req1 = report
+        .criteria
+        .iter()
+        .find(|c| c.requirement_id == "REQ-001")
+        .unwrap();
+    assert!(matches!(
+        req1.verified_by,
+        Some(VerifiedBy::Test { passed: true })
+    ));
 
-    let req2 = report.criteria.iter().find(|c| c.requirement_id == "REQ-002").unwrap();
-    assert!(matches!(req2.verified_by, Some(VerifiedBy::Test { passed: false })));
+    let req2 = report
+        .criteria
+        .iter()
+        .find(|c| c.requirement_id == "REQ-002")
+        .unwrap();
+    assert!(matches!(
+        req2.verified_by,
+        Some(VerifiedBy::Test { passed: false })
+    ));
 
     assert!(report.needs_test.is_empty());
+}
+
+#[test]
+fn stale_junit_cannot_survive_a_failing_test_run() {
+    let dir = tempdir().unwrap();
+    junit_fixture(dir.path());
+    let spec = Spec::parse(SPEC, Path::new("spec.md")).unwrap();
+    let config = Config {
+        test_command: Some("false".to_string()),
+        ..config_with_junit()
+    };
+    let error = verify::run(
+        &spec,
+        dir.path(),
+        &config,
+        None,
+        &VerdictStore::default(),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(!dir.path().join("junit.xml").exists());
+}
+
+#[test]
+fn malformed_configured_junit_is_a_verification_error() {
+    let dir = tempdir().unwrap();
+    let spec = Spec::parse(SPEC, Path::new("spec.md")).unwrap();
+    let config = Config {
+        test_command: Some("printf broken > junit.xml".to_string()),
+        ..config_with_junit()
+    };
+    let error = verify::run(
+        &spec,
+        dir.path(),
+        &config,
+        None,
+        &VerdictStore::default(),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[test]
@@ -105,10 +161,26 @@ fn judge_verdicts_resolve_judge_mode_criteria_when_no_junit_match() {
 
     let mut verdicts = VerdictStore::default();
     verdicts
-        .submit(&spec, "REQ-003", 0, "judge-1".into(), Verdict::Pass, "measured, fine".into(), "2026-01-01T00:00:00Z".into())
+        .submit(
+            &spec,
+            "REQ-003",
+            0,
+            "judge-1".into(),
+            Verdict::Pass,
+            "measured, fine".into(),
+            "2026-01-01T00:00:00Z".into(),
+        )
         .unwrap();
     verdicts
-        .submit(&spec, "REQ-003", 1, "judge-1".into(), Verdict::Uncertain, "can't tell".into(), "2026-01-01T00:00:00Z".into())
+        .submit(
+            &spec,
+            "REQ-003",
+            1,
+            "judge-1".into(),
+            Verdict::Uncertain,
+            "can't tell".into(),
+            "2026-01-01T00:00:00Z".into(),
+        )
         .unwrap();
 
     let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
@@ -118,7 +190,13 @@ fn judge_verdicts_resolve_judge_mode_criteria_when_no_junit_match() {
         .iter()
         .find(|c| c.requirement_id == "REQ-003" && c.criterion_index == 0)
         .unwrap();
-    assert!(matches!(&c0.verified_by, Some(VerifiedBy::Judge { resolution: Resolution::Pass, .. })));
+    assert!(matches!(
+        &c0.verified_by,
+        Some(VerifiedBy::Judge {
+            resolution: Resolution::Pass,
+            ..
+        })
+    ));
     assert_eq!(c0.score(), 1.0);
 
     let c1 = report
@@ -128,9 +206,18 @@ fn judge_verdicts_resolve_judge_mode_criteria_when_no_junit_match() {
         .unwrap();
     // single-shot config (required=1, of=1): one Uncertain vote alone can't
     // reach a Pass or Fail majority, so it escalates rather than failing.
-    assert!(matches!(&c1.verified_by, Some(VerifiedBy::Judge { resolution: Resolution::Escalate, .. })));
+    assert!(matches!(
+        &c1.verified_by,
+        Some(VerifiedBy::Judge {
+            resolution: Resolution::Escalate,
+            ..
+        })
+    ));
     assert_eq!(c1.score(), 0.0);
-    assert!(report.needs_human_decision.iter().any(|c| c.requirement_id == "REQ-003" && c.criterion_index == 1));
+    assert!(report
+        .needs_human_decision
+        .iter()
+        .any(|c| c.requirement_id == "REQ-003" && c.criterion_index == 1));
 
     assert!(report.needs_judge.is_empty());
 }
@@ -144,23 +231,54 @@ fn judge_consensus_requires_multiple_agreeing_submissions() {
 
     // 1 of 3: not enough yet
     verdicts
-        .submit(&spec, "REQ-003", 0, "judge-1".into(), Verdict::Pass, "x".into(), "now".into())
+        .submit(
+            &spec,
+            "REQ-003",
+            0,
+            "judge-1".into(),
+            Verdict::Pass,
+            "x".into(),
+            "now".into(),
+        )
         .unwrap();
     let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
-    let entry = report.needs_judge.iter().find(|e| e.criterion.requirement_id == "REQ-003" && e.criterion.criterion_index == 0).unwrap();
+    let entry = report
+        .needs_judge
+        .iter()
+        .find(|e| e.criterion.requirement_id == "REQ-003" && e.criterion.criterion_index == 0)
+        .unwrap();
     assert_eq!(entry.submissions_received, 1);
     assert_eq!(entry.submissions_needed, 3);
 
     // 2 of 3, disagreeing: still not enough
     verdicts
-        .submit(&spec, "REQ-003", 0, "judge-2".into(), Verdict::Fail, "x".into(), "now".into())
+        .submit(
+            &spec,
+            "REQ-003",
+            0,
+            "judge-2".into(),
+            Verdict::Fail,
+            "x".into(),
+            "now".into(),
+        )
         .unwrap();
     let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
-    assert!(report.needs_judge.iter().any(|e| e.criterion.requirement_id == "REQ-003" && e.criterion.criterion_index == 0));
+    assert!(report
+        .needs_judge
+        .iter()
+        .any(|e| e.criterion.requirement_id == "REQ-003" && e.criterion.criterion_index == 0));
 
     // 3 of 3, 2 agreeing Pass: resolves as Pass
     verdicts
-        .submit(&spec, "REQ-003", 0, "judge-3".into(), Verdict::Pass, "x".into(), "now".into())
+        .submit(
+            &spec,
+            "REQ-003",
+            0,
+            "judge-3".into(),
+            Verdict::Pass,
+            "x".into(),
+            "now".into(),
+        )
         .unwrap();
     let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
     let c0 = report
@@ -170,7 +288,12 @@ fn judge_consensus_requires_multiple_agreeing_submissions() {
         .unwrap();
     assert!(matches!(
         &c0.verified_by,
-        Some(VerifiedBy::Judge { resolution: Resolution::Pass, pass_count: 2, of: 3, .. })
+        Some(VerifiedBy::Judge {
+            resolution: Resolution::Pass,
+            pass_count: 2,
+            of: 3,
+            ..
+        })
     ));
 }
 
@@ -181,9 +304,39 @@ fn judge_consensus_escalates_on_genuine_split_vote() {
     let config = Config::default(); // default judge_consensus: 2-of-3
     let mut verdicts = VerdictStore::default();
 
-    verdicts.submit(&spec, "REQ-003", 0, "judge-1".into(), Verdict::Pass, "x".into(), "now".into()).unwrap();
-    verdicts.submit(&spec, "REQ-003", 0, "judge-2".into(), Verdict::Fail, "x".into(), "now".into()).unwrap();
-    verdicts.submit(&spec, "REQ-003", 0, "judge-3".into(), Verdict::Uncertain, "x".into(), "now".into()).unwrap();
+    verdicts
+        .submit(
+            &spec,
+            "REQ-003",
+            0,
+            "judge-1".into(),
+            Verdict::Pass,
+            "x".into(),
+            "now".into(),
+        )
+        .unwrap();
+    verdicts
+        .submit(
+            &spec,
+            "REQ-003",
+            0,
+            "judge-2".into(),
+            Verdict::Fail,
+            "x".into(),
+            "now".into(),
+        )
+        .unwrap();
+    verdicts
+        .submit(
+            &spec,
+            "REQ-003",
+            0,
+            "judge-3".into(),
+            Verdict::Uncertain,
+            "x".into(),
+            "now".into(),
+        )
+        .unwrap();
 
     let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
     let c0 = report
@@ -191,14 +344,26 @@ fn judge_consensus_escalates_on_genuine_split_vote() {
         .iter()
         .find(|c| c.requirement_id == "REQ-003" && c.criterion_index == 0)
         .unwrap();
-    assert!(matches!(&c0.verified_by, Some(VerifiedBy::Judge { resolution: Resolution::Escalate, .. })));
+    assert!(matches!(
+        &c0.verified_by,
+        Some(VerifiedBy::Judge {
+            resolution: Resolution::Escalate,
+            ..
+        })
+    ));
     assert_eq!(c0.score(), 0.0);
     // escalated, not a plain fail — reported separately so a human decides,
     // and NOT in needs_judge (that's for "not enough submissions yet", which
     // isn't the case here — REQ-003's other criterion, with zero submissions,
     // legitimately still shows up there).
-    assert!(report.needs_human_decision.iter().any(|c| c.requirement_id == "REQ-003" && c.criterion_index == 0));
-    assert!(!report.needs_judge.iter().any(|e| e.criterion.requirement_id == "REQ-003" && e.criterion.criterion_index == 0));
+    assert!(report
+        .needs_human_decision
+        .iter()
+        .any(|c| c.requirement_id == "REQ-003" && c.criterion_index == 0));
+    assert!(!report
+        .needs_judge
+        .iter()
+        .any(|e| e.criterion.requirement_id == "REQ-003" && e.criterion.criterion_index == 0));
 }
 
 #[test]
@@ -212,10 +377,23 @@ fn ungraded_criteria_are_reported_separately_by_mode() {
     let report = verify::run(&spec, dir.path(), &config, None, &verdicts, None).unwrap();
 
     // REQ-001 and REQ-002 are `test` mode with no evidence at all -> needs_test
-    assert!(report.needs_test.iter().any(|c| c.requirement_id == "REQ-001"));
-    assert!(report.needs_test.iter().any(|c| c.requirement_id == "REQ-002"));
+    assert!(report
+        .needs_test
+        .iter()
+        .any(|c| c.requirement_id == "REQ-001"));
+    assert!(report
+        .needs_test
+        .iter()
+        .any(|c| c.requirement_id == "REQ-002"));
     // REQ-003's two `judge` mode criteria have no verdict -> needs_judge
-    assert_eq!(report.needs_judge.iter().filter(|e| e.criterion.requirement_id == "REQ-003").count(), 2);
+    assert_eq!(
+        report
+            .needs_judge
+            .iter()
+            .filter(|e| e.criterion.requirement_id == "REQ-003")
+            .count(),
+        2
+    );
 
     // every criterion in this report is ungraded, so verification_ratio is 0
     assert_eq!(report.verification_ratio, 0.0);
@@ -260,9 +438,9 @@ system_design:
 
 #[test]
 fn review_score_only_counted_when_review_record_present_and_tracks_freshness() {
+    use provespec_core::lockfile::combined_hash;
     use provespec_core::review::{ReviewRecord, ReviewStatus};
     use provespec_core::traceability;
-    use provespec_core::lockfile::combined_hash;
 
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("export.py"), "# @spec:REQ-001\n").unwrap();

@@ -29,7 +29,15 @@ fn clean_lockfile_reports_no_drift() {
     fs::write(&generated, "fn export() {} // @spec:REQ-001\n").unwrap();
 
     let spec = Spec::parse(VALID, Path::new("spec.md")).unwrap();
-    let lockfile = Lockfile::new(&spec, "v1", None, "2026-01-01T00:00:00Z", dir.path(), std::slice::from_ref(&generated)).unwrap();
+    let lockfile = Lockfile::new(
+        &spec,
+        "v1",
+        None,
+        "2026-01-01T00:00:00Z",
+        dir.path(),
+        std::slice::from_ref(&generated),
+    )
+    .unwrap();
 
     let lock_path = dir.path().join("specs/widget-export/spec.lock");
     lockfile.save(&lock_path).unwrap();
@@ -47,7 +55,15 @@ fn detects_spec_change() {
     fs::write(&generated, "fn export() {}\n").unwrap();
 
     let spec = Spec::parse(VALID, Path::new("spec.md")).unwrap();
-    let lockfile = Lockfile::new(&spec, "v1", None, "2026-01-01T00:00:00Z", dir.path(), std::slice::from_ref(&generated)).unwrap();
+    let lockfile = Lockfile::new(
+        &spec,
+        "v1",
+        None,
+        "2026-01-01T00:00:00Z",
+        dir.path(),
+        std::slice::from_ref(&generated),
+    )
+    .unwrap();
 
     let changed_spec_src = VALID.replace("0.1.0", "0.2.0");
     let changed_spec = Spec::parse(&changed_spec_src, Path::new("spec.md")).unwrap();
@@ -64,7 +80,15 @@ fn detects_changed_and_missing_generated_files() {
     fs::write(&generated, "fn export() {}\n").unwrap();
 
     let spec = Spec::parse(VALID, Path::new("spec.md")).unwrap();
-    let lockfile = Lockfile::new(&spec, "v1", None, "2026-01-01T00:00:00Z", dir.path(), std::slice::from_ref(&generated)).unwrap();
+    let lockfile = Lockfile::new(
+        &spec,
+        "v1",
+        None,
+        "2026-01-01T00:00:00Z",
+        dir.path(),
+        std::slice::from_ref(&generated),
+    )
+    .unwrap();
 
     fs::write(&generated, "fn export() { /* hand-edited */ }\n").unwrap();
     let drift = lockfile.check_drift(&spec, dir.path());
@@ -86,7 +110,10 @@ fn combined_hash_is_stable_and_detects_changes() {
     let files = vec![a.clone(), b.clone()];
     let hash1 = combined_hash(dir.path(), &files).unwrap();
     let hash2 = combined_hash(dir.path(), &files).unwrap();
-    assert_eq!(hash1, hash2, "same file set/contents should hash identically");
+    assert_eq!(
+        hash1, hash2,
+        "same file set/contents should hash identically"
+    );
 
     // order-independence: reversing the input slice shouldn't change the hash
     let reversed = vec![b.clone(), a.clone()];
@@ -94,7 +121,10 @@ fn combined_hash_is_stable_and_detects_changes() {
 
     fs::write(&a, "fn a() { /* changed */ }\n").unwrap();
     let hash3 = combined_hash(dir.path(), &files).unwrap();
-    assert_ne!(hash1, hash3, "changing a file's contents should change the hash");
+    assert_ne!(
+        hash1, hash3,
+        "changing a file's contents should change the hash"
+    );
 
     let just_a = vec![a.clone()];
     let hash4 = combined_hash(dir.path(), &just_a).unwrap();

@@ -11,7 +11,19 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 const DEFAULT_IGNORE_DIRS: &[&str] = &[
-    ".git", "node_modules", "target", "dist", "build", ".venv", "venv", "vendor",
+    ".git",
+    ".github",
+    ".provespec",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "vendor",
+    "specs",
+    "docs",
+    "eval",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,7 +68,10 @@ pub fn covered_files(matrix: &TraceabilityMatrix) -> Vec<PathBuf> {
 
 /// Scans `root` for `@spec:REQ-NNN` markers and cross-references them
 /// against `requirement_ids` from the spec under verification.
-pub fn scan(root: &Path, requirement_ids: &BTreeSet<String>) -> std::io::Result<TraceabilityMatrix> {
+pub fn scan(
+    root: &Path,
+    requirement_ids: &BTreeSet<String>,
+) -> std::io::Result<TraceabilityMatrix> {
     let marker_re = Regex::new(r"@spec:(REQ-[0-9]{3,})").expect("valid regex");
     let mut covered: BTreeMap<String, Vec<Marker>> = BTreeMap::new();
 
@@ -64,8 +79,10 @@ pub fn scan(root: &Path, requirement_ids: &BTreeSet<String>) -> std::io::Result<
         .into_iter()
         .filter_entry(|e| !is_ignored(e.path()))
     {
-        let entry = entry
-            .map_err(|e| e.into_io_error().unwrap_or_else(|| std::io::Error::other("walkdir error")))?;
+        let entry = entry.map_err(|e| {
+            e.into_io_error()
+                .unwrap_or_else(|| std::io::Error::other("walkdir error"))
+        })?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -75,6 +92,9 @@ pub fn scan(root: &Path, requirement_ids: &BTreeSet<String>) -> std::io::Result<
         for (idx, line) in content.lines().enumerate() {
             for caps in marker_re.captures_iter(line) {
                 let req_id = caps[1].to_string();
+                if !requirement_ids.contains(&req_id) {
+                    continue;
+                }
                 covered.entry(req_id.clone()).or_default().push(Marker {
                     requirement_id: req_id,
                     file: entry.path().to_path_buf(),

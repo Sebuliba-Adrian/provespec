@@ -45,6 +45,34 @@ per-criterion verification, design coverage, drift, review).
 provespec verify widget-export
 ```
 
+`verify` is strict: it exits non-zero until the spec is verified, reviewed,
+locked, and drift-free. Use `report` when you only want to display the last
+report without enforcing the gate.
+
+## `provespec check [spec]`
+
+CI gate for one spec or every spec. It exits non-zero if anything is not
+release-ready.
+
+```sh
+provespec check
+provespec check widget-export
+```
+
+## `provespec doctor [--fix]`
+
+Detects common repository ecosystems, reports verification configuration,
+and can safely fill missing test defaults.
+
+## `provespec integrations install <claude|codex>`
+
+Installs the workflow skill embedded in the binary. Use `--directory` for
+a custom skills root and `integrations status` to inspect installations.
+
+## `provespec completions <shell>`
+
+Generates completions for bash, elvish, fish, PowerShell, or zsh.
+
 ## `provespec report <spec>`
 
 Re-prints the most recent `verify-report.json` without re-running

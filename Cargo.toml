@@ -3,9 +3,15 @@ resolver = "2"
 members = ["crates/provespec-core", "crates/provespec-cli"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/Sebuliba-Adrian/provespec"
+homepage = "https://github.com/Sebuliba-Adrian/provespec"
+readme = "README.md"
+keywords = ["specification", "testing", "ai", "workflow", "verification"]
+categories = ["command-line-utilities", "development-tools"]
+rust-version = "1.82"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -15,6 +21,7 @@ jsonschema = "0.18"
 sha2 = "0.10"
 regex = "1"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 anyhow = "1"
 thiserror = "1"
 walkdir = "2"

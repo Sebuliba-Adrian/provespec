@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::{Result, ProveSpecError};
+use crate::error::{ProveSpecError, Result};
 use crate::spec::Spec;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,7 +130,11 @@ pub fn combined_hash(repo_root: &Path, files: &[PathBuf]) -> std::io::Result<Str
     let mut entries = Vec::with_capacity(files.len());
     for path in files {
         let hash = hash_file(path)?;
-        let rel = path.strip_prefix(repo_root).unwrap_or(path).to_string_lossy().to_string();
+        let rel = path
+            .strip_prefix(repo_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
         entries.push((rel, hash));
     }
     entries.sort();

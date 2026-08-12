@@ -5,6 +5,34 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 project doesn't have tagged releases yet, so entries are grouped by the
 `Cargo.toml` workspace version at the time.
 
+## 0.6.0 — 2026-08-12
+
+### Added
+
+- Cross-platform GitHub Release builds, checksum manifests, and shell and
+  PowerShell installers for prebuilt binaries.
+- `provespec check [spec]`, a strict CI gate for one or every spec.
+- `provespec doctor [--fix]` with repository/test-runner detection.
+- Embedded Claude Code and Codex workflow installation through
+  `provespec integrations`.
+- Shell completion generation, `status`, and automatic single-spec
+  selection for `verify` and `report`.
+
+### Changed
+
+- `verify` now exits non-zero until work is verified, reviewed, locked, and
+  drift-free; `report` remains the read-only display command.
+- `lock update` refuses unverified work, even when a clean review exists.
+- Configured JUnit evidence must be fresh and valid and cannot override a
+  failing test command.
+- Traceability ignores documentation, specs, eval fixtures, and workflow
+  metadata by default.
+
+### Security
+
+- Repository paths are constrained to the repository and invalid judge
+  consensus settings are rejected.
+
 ## 0.5.0: `next`, and closing the documentation gaps
 
 ### Added

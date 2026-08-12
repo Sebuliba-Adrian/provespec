@@ -123,15 +123,33 @@ fn run_case(name: &str, case_dir: &Path) -> CaseResult {
     }
 }
 
-fn score_case(name: &str, spec: &Spec, repo_dir: &Path, spec_path: &Path, min_score: f64) -> CaseResult {
+fn score_case(
+    name: &str,
+    spec: &Spec,
+    repo_dir: &Path,
+    spec_path: &Path,
+    min_score: f64,
+) -> CaseResult {
     let config = Config::load(&Config::default_path(repo_dir)).unwrap_or_default();
     let spec_dir = spec_path.parent().unwrap_or(repo_dir);
-    let verdicts = VerdictStore::load(&judge::default_verdict_store_path(spec_dir)).unwrap_or_default();
+    let verdicts =
+        VerdictStore::load(&judge::default_verdict_store_path(spec_dir)).unwrap_or_default();
     let lockfile_path = lockfile::default_lockfile_path(spec_dir);
-    let lockfile = if lockfile_path.exists() { Lockfile::load(&lockfile_path).ok() } else { None };
+    let lockfile = if lockfile_path.exists() {
+        Lockfile::load(&lockfile_path).ok()
+    } else {
+        None
+    };
     let review = ReviewRecord::load(&crate::review::default_review_path(spec_dir)).unwrap_or(None);
 
-    match verify::run(spec, repo_dir, &config, lockfile.as_ref(), &verdicts, review.as_ref()) {
+    match verify::run(
+        spec,
+        repo_dir,
+        &config,
+        lockfile.as_ref(),
+        &verdicts,
+        review.as_ref(),
+    ) {
         Ok(report) if report.score + 1e-9 >= min_score => CaseResult {
             case: name.to_string(),
             passed: true,
